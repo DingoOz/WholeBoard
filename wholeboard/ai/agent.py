@@ -135,7 +135,11 @@ Design spec (the `spec` argument of submit_design)
 - "rules" is optional; the defaults suit JLCPCB's standard process. Each board also gets a .kicad_dru with \
 JLCPCB's limits for its layer count, so DRC checks annular rings, hole spacing and silkscreen too. Track \
 heating is checked with IPC-2152 (rules.trace_heating "ipc2221" for the older, stricter charts on inner layers). \
-A buck converter's input loop (VIN pin, input capacitor, GND pin) is warned above rules.hot_loop_mm2 (20 mm²).
+A buck converter's input loop (VIN pin, input capacitor, GND pin) is warned above rules.hot_loop_mm2 (20 mm²). \
+Crystal load capacitors are warned more than rules.crystal_cap_mm (3 mm) from the crystal, and the crystal more \
+than rules.crystal_pin_mm (10 mm) from its chip. Each chip's decoupling (capacitor, track and via inductance) \
+is warned when it cannot hold the rail within rules.pdn_ripple_pct (5 %) through the chip's current step up to \
+rules.pdn_f_mhz (50 MHz): put the 100 nF capacitors at the pins.
 - "blocks": building blocks (format below); their parts and nets are added to "components" and "nets".
 - board.outline: [[x, y], ...] a polygon in mm for a non-rectangular board (width/height follow from it).
 - board.mounting_holes.positions: [[x, y], ...] hole centres, instead of one in each corner.

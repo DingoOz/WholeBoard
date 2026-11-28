@@ -388,6 +388,26 @@ def test_report_pdf(tmp_path):
     assert out.read_bytes()[:4] == b"%PDF" and out.stat().st_size > 2000
 
 
+def test_report_pdf_with_the_mains_review_pack(tmp_path):
+    pytest.importorskip("reportlab")
+    pypdf = pytest.importorskip("pypdf")
+    from wholeboard import report
+    from wholeboard.project import Project
+    spec = {"name": "m", "board": {"width_mm": 40, "height_mm": 30}, "mains": {"nets": ["AC_L", "AC_N"], "volts": 230},
+            "components": [{"ref": "F1", "value": "Fuse 1A", "footprint": "Fuse:Fuseholder_TR5_Littelfuse_No560_No460"},
+                           {"ref": "PS1", "value": "HLK-PM01", "footprint": "Converter_ACDC:Converter_ACDC_Hi-Link_HLK-PMxx"}],
+            "nets": [{"name": "AC_L", "pins": ["F1.2", "PS1.1"]}, {"name": "AC_N", "pins": ["PS1.2"]},
+                     {"name": "GND", "pins": ["PS1.3"]}, {"name": "+5V", "pins": ["PS1.4"]}]}
+    ms = {"mains": True, "slots": 1, "problems": [], "rows": [
+        {"kind": "isolation", "a": "PS1.2 (AC_N)", "b": "PS1.3 (GND)", "clearance_mm": 6.0, "need_mm": 3.0,
+         "creepage_mm": 6.5, "need_creepage_mm": 5.0, "ok": True}]}
+    p = Project(tmp_path, {"id": "x", "title": "Mains", "revision": 1, "spec": spec,
+                           "visuals": {"drc:mains": {"report": ms}}, "artifacts": {"folder": str(tmp_path)}})
+    text = " ".join(pg.extract_text() for pg in pypdf.PdfReader(report.generate(p)).pages)
+    assert "Mains review pack" in text and "not a certification" in text and "not performed" in text
+    assert "Every measured spacing passes" in text and "HLK-PM01" in text
+
+
 # ------------------------------------------------------------------ placement fallback
 def test_place_falls_back_to_full_mode(tmp_path, monkeypatch):
     from wholeboard import router

@@ -843,7 +843,7 @@ const CHECK_HELP = {
   netlist: ["Design check", "Before anything is drawn, WholeBoard checks the design: each footprint exists and its pads match the symbol's pins, each net joins at least two pins, and each part is in stock at JLCPCB."],
   erc: ["Electrical rules check", "KiCad reads the schematic for outputs driving each other, inputs left floating, power pins with nothing to power them and wires that go nowhere."],
   drc: ["Design rule check", "KiCad measures the finished board against JLCPCB's limits: copper spacing, track widths, hole sizes, the board edge and the silkscreen."],
-  checks: ["Board checks", "WholeBoard works out the current in each track (from the simulation, or estimated), then how much it heats, how much voltage it loses, how far each chip's supply pins are from a decoupling capacitor, and how big each switching regulator's input loop is."],
+  checks: ["Board checks", "WholeBoard works out the current in each track (from the simulation, or estimated), then how much it heats, how much voltage it loses, how far each chip's supply pins are from a decoupling capacitor, whether those capacitors can hold the rail through the chip's current steps, how close each crystal sits to its load capacitors and its chip, and how big each switching regulator's input loop is."],
   impedance: ["Controlled impedance", "Traces that need a set impedance (USB, Ethernet, fast buses) are measured: their width, length, vias and stubs, and how closely the pairs and buses match in length."],
   mains: ["Mains spacing", "Mains voltage needs wide gaps. WholeBoard measures the clearance through the air and the creepage along the board between mains copper and everything else."],
   case: ["Case fit", "The board is fitted into the chosen case: the parts must clear the lid, and the connectors must line up with holes in its walls."],
@@ -1186,6 +1186,15 @@ const RENDER = {
       table(["Converter", "Loop", "Area", "Inductance (rough)"], r.hot_loops.map(h => [el("b", {}, h.ref),
         h.cap ? `${h.vin} → ${h.cap} → ${h.ground}` : "no input capacitor",
         h.area_mm2 != null ? `${h.area_mm2} mm² (limit ${h.limit_mm2})` : "–", h.loop_nh != null ? `${h.loop_nh} nH` : "–"])));
+    if (r.pdn?.length) body.append(el("h5", {}, `Decoupling inductance (holds the target up to, aim ${r.pdn_f_mhz} MHz)`),
+      table(["Chip", "Net", "Step", "Target", "Capacitors", "Inductance", "Holds to"], r.pdn.map(x => [el("b", {}, x.ref), x.net,
+        x.step_ma != null ? `${x.step_ma} mA` : "–", `${x.target_mohm} mΩ`,
+        x.caps.slice(0, 3).map(c => `${c.ref} ${c.distance_mm} mm (${c.nh} nH)`).join(", ") || "none",
+        x.l_nh != null ? `${x.l_nh} nH` : "–", x.f_max_mhz != null ? `${x.f_max_mhz} MHz` : "–"])));
+    if (r.pdn_note) body.append(el("p", { class: "muted" }, r.pdn_note));
+    if (r.crystals?.length) body.append(el("h5", {}, "Crystals"),
+      table(["Crystal", "Net", "Load capacitor", "Oscillator pin"], r.crystals.map(x => [el("b", {}, x.ref), x.net,
+        x.cap ? `${x.cap}, ${x.cap_mm} mm` : "none", x.pin ? `${x.pin}, ${x.pin_mm} mm` : "–"])));
     return card(v.title, body);
   },
   review(v) {

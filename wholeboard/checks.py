@@ -9,6 +9,9 @@
 - Converter hot loop: a buck converter's input current switches round the loop from its VIN pin through the input
   capacitor to its GND pin. The loop's area (and a rough inductance) is warned above rules.hot_loop_mm2 (20 mm²):
   that loop's inductance rings at every switching edge, so datasheets put the input capacitor at the pins.
+- Decoupling inductance: pdn estimates each chip's mounted decoupling inductance and warns when it cannot hold the
+  rail's target impedance through the chip's current step up to rules.pdn_f_mhz (50 MHz).
+- Crystals: crystal checks each crystal's load capacitors and its distance from the oscillator pins.
 """
 
 from __future__ import annotations
@@ -169,7 +172,7 @@ def _hot_loop(part, ground: str | None, pads: list[dict]) -> dict | None:
 def run(spec: dict, geo: dict, net_current_ma: dict | None = None, supplies: list[dict] | None = None,
         max_rise_c: float = 10.0, sim_res: dict | None = None) -> dict:
     """sim_res: the simulation's results, for the rail voltages at the load pins (railvolts)."""
-    from . import railvolts, sim
+    from . import crystal, pdn, railvolts, sim
     spec = design.normalise(spec)
     method = spec["rules"].get("trace_heating") if spec["rules"].get("trace_heating") in METHODS else "ipc2152"
     other = next(m for m in METHODS if m != method)
@@ -282,7 +285,21 @@ def run(spec: dict, geo: dict, net_current_ma: dict | None = None, supplies: lis
                 warnings.append(f"{c['ref']} pin {pad} ({row['pin']}): nearest decoupling capacitor {best[0]} is "
                                 f"{best[1]:.1f} mm away; keep it within {limit:g} mm (give it a placement next to "
                                 f"{c['ref']})")
+    # ---- decoupling inductance against each chip's current step, and crystal layout
+    parts = {}
+    for c in spec["components"]:
+        part = nl._part(c)
+        part.kind = sim.classify(part)
+        parts[c["ref"]] = part
+    try:
+        pd = pdn.check(spec, geo, nl, parts, sim_res)
+    except Exception as e:  # noqa: BLE001 - the other checks still run
+        pd = {"pdn": [], "warnings": [], "note": f"The decoupling inductance was not worked out: {e}"}
+    warnings += pd["warnings"]
+    xt = crystal.check(spec, geo, nl.ground)
+    warnings += xt["warnings"]
     rows.sort(key=lambda r: -r["current_ma"])
     return {"source": source, "method": method, "tracks": rows, "rails": rails["rails"], "rails_note": rails["note"],
-            "decoupling": decoupling, "hot_loops": hot_loops,
+            "decoupling": decoupling, "hot_loops": hot_loops, "pdn": pd["pdn"], "pdn_note": pd["note"],
+            "pdn_f_mhz": pd.get("f_mhz"), "crystals": xt["crystals"],
             "problems": problems, "warnings": warnings, "ok": not problems}

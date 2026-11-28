@@ -1,4 +1,5 @@
-"""A PDF report of the project: summary, renders, cost, BOM, simulation, power and enclosure, then the schematic."""
+"""A PDF report of the project: summary, renders, cost, BOM, simulation, power and enclosure, then the schematic.
+A mains board also gets a review pack: process, fuse, barrier, spacing table and the tests still to run."""
 
 from __future__ import annotations
 
@@ -7,7 +8,7 @@ import re
 import time
 from pathlib import Path
 
-from . import design
+from . import design, mains
 from .jlc import quote as jquote
 from .project import Project
 
@@ -166,7 +167,23 @@ def generate(p: Project) -> Path:
         story += [Paragraph("Board checks", h2)] + [Paragraph("• " + esc(n), body)
                                                     for n in checks["problems"] + checks["warnings"]]
 
-    enc = (vis.get("enclosure:enclosure") or {}).get("summary")
+    pack = mains.review_pack(spec, (vis.get("drc:mains") or {}).get("report"))
+    if pack:
+        story += [PageBreak(), Paragraph(pack["title"], h2), Paragraph(f"<b>{esc(pack['note'])}</b>", body),
+                  Spacer(1, 2 * mm), table(["", ""], pack["process"], [35 * mm, 135 * mm]),
+                  Paragraph("Fuse", h2)] + [Paragraph("• " + esc(f), body) for f in pack["fuses"]]
+        story += [Paragraph("Isolation barrier", h2)] + [Paragraph("• " + esc(x), body) for x in pack["barrier"]]
+        story += [Paragraph("Spacing required", h2),
+                  table(["Between", "At least", "Source"], pack["requirements"], [70 * mm, 22 * mm, 78 * mm]),
+                  Paragraph("Spacing measured on the routed board", h2), Paragraph(esc(pack["status"]), body)]
+        if pack["measured"]:
+            story.append(table(["Kind", "From", "To", "Clearance (got / need)", "Creepage (got / need)", "Result"],
+                               pack["measured"], [18 * mm, 40 * mm, 40 * mm, 27 * mm, 27 * mm, 18 * mm]))
+        story += [Paragraph("Tests for a test house (not performed)", h2)] + \
+                 [Paragraph("☐ " + esc(t) + " — <i>not performed</i>", body) for t in pack["tests"]]
+        story += [Paragraph("Sources", h2), table(["Figure", "Source"], pack["sources"], [55 * mm, 115 * mm])]
+
+    enc =(vis.get("enclosure:enclosure") or {}).get("summary")
     case = (vis.get("enclosure:case") or {}).get("result")
     if enc or case:
         part = [Paragraph("Enclosure", h2)]
