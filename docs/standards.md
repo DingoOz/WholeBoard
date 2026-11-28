@@ -32,6 +32,11 @@ interpolating. Both choices are conservative.
 | Copper resistivity, 1.72 × 10⁻⁸ Ω·m at 20 °C | Annealed copper | `checks.CU_RHO` | – |
 | Copper thickness: 35 µm outer, 17.5 µm inner | JLCPCB standard stack-up | `checks.CU_THICK_MM` | 2026-10 |
 | Microstrip and coupled-microstrip impedance | IPC-2141A formulas | `impedance.microstrip`, `impedance.diff_microstrip` | 2026-10 |
+| Via inductance, 5.08 h (ln(4h/d) + 1) nH | Howard Johnson and Martin Graham, *High-Speed Digital Design* (1993) | `pdn.via_nh` | 2026-11 |
+| Track inductance from impedance, L' = Z₀ √ε_eff / c | Transmission-line theory, with the IPC-2141A microstrip Z₀ | `pdn.track_nh_per_mm` | 2026-11 |
+| Capacitor ESL by case size (0.3–1.0 nH, 0201–1206) | Typical MLCC figures from the makers' ESL data (Murata, KEMET) | `pdn.ESL_NH` | 2026-11 |
+| Decoupling target impedance, V × ripple / ΔI, and holding it to 50 MHz | A common PDN rule of thumb; the 5 % and 50 MHz defaults are WholeBoard's | `pdn.RIPPLE_PCT`, `pdn.F_MHZ` | 2026-11 |
+| Crystal and load capacitors as close to the oscillator pins as they go | ST AN2867 *Oscillator design guide*; Raspberry Pi *Hardware design with RP2040*. The 3 mm and 10 mm limits are WholeBoard's: the notes give no figure | `crystal.CAP_MM`, `crystal.PIN_MM` | 2026-11 |
 | Stack-ups JLC04161H-7628 and JLC06161H-2116 | JLCPCB impedance stack-up pages | `impedance.STACKUPS` | 2026-10 |
 
 ## Interface limits

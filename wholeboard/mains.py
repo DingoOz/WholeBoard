@@ -119,6 +119,14 @@ def sides(spec: dict, cfg: dict) -> tuple[set[str], dict[str, list[str]]]:
     return hot, crossing
 
 
+def fuses(spec: dict, cfg: dict) -> list[str]:
+    """The fuses on the mains nets."""
+    pins = {n["name"]: {p.split(".", 1)[0] for p in n.get("pins") or []} for n in spec.get("nets") or []}
+    return [c["ref"] for c in spec.get("components") or []
+            if FUSE.search(str(c.get("ref", ""))[:2] + " " + str(c.get("value") or "") + " " + str(c.get("description") or ""))
+            and any(c["ref"] in pins.get(n, ()) for n in cfg["nets"])]
+
+
 def validate(spec: dict) -> tuple[list[str], list[str]]:
     """Before building: refuse a mains design with no fuse or no isolation barrier."""
     errors, warnings = [], []
@@ -143,11 +151,7 @@ def validate(spec: dict) -> tuple[list[str], list[str]]:
     if errors:
         return errors, warnings
     comps = spec.get("components") or []
-    pins = {n["name"]: {p.split(".", 1)[0] for p in n.get("pins") or []} for n in spec.get("nets") or []}
-    fuses = [c["ref"] for c in comps if FUSE.search(str(c.get("ref", ""))[:2] + " " + str(c.get("value") or "") + " "
-                                                   + str(c.get("description") or ""))
-             and any(c["ref"] in pins.get(n, ()) for n in cfg["nets"])]
-    if not fuses:
+    if not fuses(spec, cfg):
         errors.append(f"Mains design with no fuse: put a fuse (ref F1, e.g. a 5x20 mm or TR5 slow-blow fuse sized "
                       f"for the load) in series with the live input, on one of {', '.join(cfg['nets'])}.")
     hot, crossing = sides(spec, cfg)
@@ -556,4 +560,75 @@ def netclasses(spec: dict) -> dict[str, list[str]]:
     return {"Mains": list(cfg["nets"]), "Mains side": sorted(hot - set(cfg["nets"]))}
 
 
-DOC = re.sub(r"\s+", " ", __doc__.split("\n\n", 1)[1]).strip()
+# ---------------------------------------------------------------- review pack for the project report
+
+REVIEW_NOTE = ("This is a review pack, not a certification. WholeBoard's checks are an aid: have the design reviewed by "
+               "someone qualified in mains safety, and have a test house run the tests below before the product is "
+               "sold or left plugged in unattended.")
+SOURCES = [("Rated impulse voltage", "IEC 60664-1, table F.1"),
+           ("Clearance for the impulse voltage", "IEC 60664-1, table F.2 (inhomogeneous field, pollution degree 2)"),
+           ("Creepage for the working voltage", "IEC 60664-1, table F.4 (pollution degree 2, material group III)"),
+           ("Reinforced insulation", "IEC 62368-1, IEC 60664-1: clearance one impulse step up, creepage twice basic"),
+           ("Slots counted in creepage", "IEC 62368-1: at least 1 mm wide (dimension X, pollution degree 2)"),
+           ("Spacing between mains conductors", "IPC-2221, table 6-1, B1 (inner) and B2 (outer, uncoated)")]
+TESTS = ["Electric strength (hi-pot) test across the isolation barrier, at the voltage IEC 62368-1 gives for reinforced "
+         "insulation",
+         "Clearance and creepage measured on the built board, including the parts' own pins, wiring and the enclosure",
+         "Touch current from the low-voltage side and any exposed metal",
+         "Single-fault and abnormal conditions: outputs shorted, a part failed open or short; the fuse clears safely",
+         "Temperature rise of the parts and the insulation at full load, in the enclosure",
+         "Enclosure: no live part reachable with the test finger, flammability rating, mechanical strength",
+         "EMC: conducted and radiated emissions and immunity (CISPR 32 / CISPR 35, FCC Part 15)",
+         "Markings, ratings label and instructions"]
+
+
+def review_pack(spec: dict, ms: dict | None = None) -> dict | None:
+    """What a reviewer of a mains board needs, with sources: the process, the fuse and barrier, the spacing
+    requirements and what was measured, the tests still to run. ms: check()'s result once the board is routed.
+    None for a board with no mains."""
+    cfg = config(spec)
+    if not cfg:
+        return None
+    from . import impedance
+    req = requirements(cfg)
+    b = spec.get("board") or {}
+    layers = int(b.get("layers") or 2)
+    comps = {c["ref"]: c for c in spec.get("components") or []}
+    hot, crossing = sides(spec, cfg)
+    part = lambda r: " ".join(x for x in (r, str(comps.get(r, {}).get("value") or ""),  # noqa: E731
+                                          str(comps.get(r, {}).get("description") or "")) if x)
+    process = [["Board", f"{layers} layers, {float(b.get('thickness_mm') or 1.6):g} mm FR-4, JLCPCB standard process"],
+               ["Stack-up", impedance.stackup(layers)["name"] if layers > 2 else "2-layer FR-4, no stack-up chosen"],
+               ["Copper", "35 µm (1 oz) outer" + (", 17.5 µm (0.5 oz) inner" if layers > 2 else "")],
+               ["Material", "FR-4 taken as material group IIIb (CTI 100–175); solder mask not counted as insulation"],
+               ["Mains", f"{cfg['volts']:g} V {cfg['kind'].upper()} working ({req['peak_v']} V peak), overvoltage "
+                         f"category {cfg['overvoltage_category']}, pollution degree 2; "
+                         + ("isolated: the low-voltage side is meant to be safe to touch" if cfg["isolated"]
+                            else "not isolated: the whole board is live")],
+               ["Mains nets", ", ".join(cfg["nets"])],
+               ["Mains side", ", ".join(sorted(hot - set(cfg["nets"]))) or "only the mains nets"]]
+    need = [["Between mains conductors, outer layers", f"{req['functional_outer_mm']:g} mm", "IPC-2221 B2"],
+            ["Between mains conductors, inner layers", f"{req['functional_inner_mm']:g} mm", "IPC-2221 B1"]]
+    if cfg["isolated"]:
+        need += [["Mains side to low-voltage side: clearance", f"{req['clearance_mm']:g} mm",
+                  f"IEC 60664-1 F.2, reinforced ({req['impulse_v']} V impulse, one step up)"],
+                 ["Mains side to low-voltage side: creepage", f"{req['creepage_mm']:g} mm",
+                  f"IEC 60664-1 F.4, reinforced (twice basic {req['basic_creepage_mm']:g} mm)"]]
+    measured, status = [], "The board has not been routed yet, so no spacing was measured."
+    if ms and ms.get("mains"):
+        for r in ms.get("rows") or []:
+            measured.append([r["kind"], r["a"], r["b"], f"{r['clearance_mm']:g} / {r['need_mm']:g} mm",
+                             f"{r['creepage_mm']:g} / {r['need_creepage_mm']:g} mm" if r.get("need_creepage_mm") is not None
+                             and r.get("creepage_mm") is not None else "–", "pass" if r["ok"] else "FAIL"])
+        bad = len(ms.get("problems") or [])
+        status = (f"{bad} spacing{'s fail' if bad != 1 else ' fails'}" if bad else "Every measured spacing passes") + \
+                 f"; {ms.get('slots', 0)} slot{'s' if ms.get('slots') != 1 else ''} milled."
+    return {"title": "Mains review pack", "note": REVIEW_NOTE, "process": process,
+            "fuses": [part(r) for r in fuses(spec, cfg)] or ["none: the design check refuses a mains board without one"],
+            "barrier": [f"{part(r)}: between {', '.join(n for n in nets if n in hot)} and "
+                        f"{', '.join(n for n in nets if n not in hot)}" for r, nets in sorted(crossing.items())]
+            or (["none: the board is not isolated"] if not cfg["isolated"] else ["none found"]),
+            "requirements": need, "measured": measured, "status": status, "tests": TESTS, "sources": SOURCES}
+
+
+DOC =re.sub(r"\s+", " ", __doc__.split("\n\n", 1)[1]).strip()

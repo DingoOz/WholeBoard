@@ -86,3 +86,28 @@ def test_dru_and_netclasses():
     assert "(constraint creepage (min 5mm))" in text and "Mains side" in text
     assert mains.netclasses(spec)["Mains"] == ["AC_L", "AC_N"]
     assert mains.dru_rules({"nets": [], "components": []}) == []
+
+
+def test_review_pack_before_and_after_routing():
+    spec = _spec()
+    assert mains.review_pack({"components": [], "nets": [{"name": "+5V"}]}) is None      # no mains
+    pack = mains.review_pack(spec)
+    assert "not a certification" in pack["note"]
+    assert pack["fuses"] == ["F1 Fuse 1A"]
+    assert any(b.startswith("PS1 HLK-PM01: between") and "+5V" in b for b in pack["barrier"])
+    need = {r[0]: r[1] for r in pack["requirements"]}
+    assert need["Mains side to low-voltage side: creepage"] == "5 mm" and "not been routed" in pack["status"]
+    assert any("hi-pot" in t for t in pack["tests"]) and any("IEC 60664-1" in s for _, s in pack["sources"])
+    pads = [_pad("U1", "1", "LED", 0, 0), _pad("U1", "2", "AC_N", 0, 2.54),
+            _pad("U1", "3", "GND", 6.3, 2.54), _pad("U1", "4", "ZC", 6.3, 0)]
+    pack = mains.review_pack(spec, mains.check(spec, {"layers": ["F.Cu", "B.Cu"], "pads": pads, "outline": []}))
+    assert pack["measured"] and pack["measured"][0][-1] == "FAIL" and "fail" in pack["status"]
+
+
+def test_review_pack_for_a_live_board():
+    nofuse = _spec(mains={"nets": ["AC_L", "AC_N"], "isolated": False},
+                   components=[{"ref": "PS1", "value": "HLK-PM01", "barrier": False}])
+    pack = mains.review_pack(nofuse)
+    assert pack["fuses"][0].startswith("none") and pack["barrier"] == ["none: the board is not isolated"]
+    assert [r[0] for r in pack["requirements"]] == ["Between mains conductors, outer layers",
+                                                     "Between mains conductors, inner layers"]

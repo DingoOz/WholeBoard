@@ -7,6 +7,14 @@ WholeBoard has no releases yet, so changes are grouped by date.
 
 ### Added
 
+- Two more checks on the routed board: each crystal's load capacitors should sit within 3 mm of its pins and the
+  crystal within 10 mm of the chip's oscillator pin (`rules.crystal_cap_mm`, `rules.crystal_pin_mm`); and each
+  chip's decoupling is given a rough inductance (capacitor ESL, track, via) and warned when it cannot hold the
+  rail within 5 % through the chip's simulated current step up to 50 MHz (`rules.pdn_ripple_pct`,
+  `rules.pdn_z_mohm`, `rules.pdn_f_mhz`). Both show on the board-checks card.
+- The project report of a mains board has a review pack: the process and stack-up, the fuse, the isolation barrier,
+  the spacing required (with sources) and measured, and the tests a test house would run, marked not performed.
+  It is labelled as a review pack, not a certification.
 - Return-path check on the routed board: each controlled net should keep a ground or power plane under it on a
   neighbouring layer. Stretches with no plane longer than 1 mm (`max_void_mm`) and crossings from one plane's net
   to another's are warned.

@@ -42,6 +42,13 @@ the requirement, and the build stops.
 Spacing between mains nets is checked only between declared mains nets
 ([decision 2](../decisions/0002-functional-spacing-between-declared-mains-nets.md)).
 
+## Review pack
+
+The project report of a mains board ends its checks with a review pack for a person or a test house: the process
+and stack-up, the fuse, the isolation barrier, the spacing required with its sources, the spacing measured on the
+routed board, and the tests a test house would run (hi-pot across the barrier, touch current, single faults,
+temperature rise, the enclosure, EMC, markings), each marked *not performed*.
+
 !!! danger
     This is an aid, not a certification. It does not check component ratings, the enclosure, earthing,
     flammability or the standards your product must meet.
