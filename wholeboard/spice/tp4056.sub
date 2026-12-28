@@ -1,0 +1,11 @@
+* Curated LiPo charger model (TP4056, 4.2 V CV regulation)
+.subckt TP4056 TEMP PROG GND VCC BAT STDBY CHRG CE
+B_en en_ok 0 V = (0.5 + 0.5*tanh((V(CE,GND)-1.0)/0.1)) * (0.5 + 0.5*tanh((V(VCC,GND)-4.0)/0.1))
+B_chg chg 0 V = min(4.2, max(V(VCC,GND) - 0.3, 0)) * V(en_ok)
+R_chg chg BAT 0.5
+I_q VCC GND 1m
+R_prog PROG GND 100k
+R_temp TEMP GND 1Meg
+R_stdby STDBY GND 10Meg
+R_chrg CHRG GND 10Meg
+.ends TP4056

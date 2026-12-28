@@ -1,0 +1,7 @@
+* Curated 10/100 Ethernet PHY model (Microchip LAN8720A)
+.subckt LAN8720 VDDIO VDD2A VDD1A VDDCR GND
+I_2a VDD2A GND 25m
+I_io VDDIO GND 15m
+B_cr VDDCR GND V = min(1.2, V(VDD2A,GND))
+R_1a VDD1A GND 1k
+.ends LAN8720

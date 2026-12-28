@@ -171,8 +171,14 @@ def _build(p: Project, spec: dict, view_origin: str | None = None) -> dict:
     p.step("netlist", "running", "Checking footprints, pads and nets")
     rep = design.validate(spec)
     part_notes = check_parts(spec)
+    try:
+        from .jlc import stock as jstock
+        part_notes += jstock.annotate_second_sources(spec)
+    except Exception:  # noqa: BLE001 - offline / lookup failure must not block validation
+        pass
     p.visual("netlist", "netlist", f"Netlist, revision {rev}",
-             components=[{k: c.get(k) for k in ("ref", "value", "footprint", "lcsc", "description")}
+             components=[{k: c.get(k) for k in ("ref", "value", "footprint", "lcsc", "alt_lcsc", "lifecycle",
+                                                "single_source", "description")}
                          for c in spec["components"]],
              nets=[{"name": n["name"], "class": n.get("class"), "pins": n["pins"]} for n in spec["nets"]],
              errors=rep.errors, warnings=rep.warnings + part_notes)
@@ -472,9 +478,10 @@ def _build(p: Project, spec: dict, view_origin: str | None = None) -> dict:
         if fw:
             fw_zip = Path(shutil.make_archive(str(exports / f"{name}-rev{rev}-firmware"), "zip", rdir / "firmware"))
             p.visual("outputs", "firmware", f"Starter firmware for {fw['mcu']} ({fw['family']})",
-                     firmware={k: fw[k] for k in ("mcu", "value", "family", "env", "pins", "notes")},
+                     firmware={k: fw[k] for k in ("mcu", "value", "family", "env", "pins", "peripherals", "notes")},
                      url=p.file_url(fw_zip), name=fw_zip.name)
             result["firmware"] = {"mcu": fw["mcu"], "family": fw["family"], "pins": len(fw["pins"]),
+                                  "peripherals": [x["label"] for x in fw.get("peripherals") or []],
                                   "notes": fw["notes"]}
         try:
             bu = bringup.guide(spec, sim_res, sim_res.get("power"), fw, (ant or {}).get("antennas"),
@@ -483,7 +490,8 @@ def _build(p: Project, spec: dict, view_origin: str | None = None) -> dict:
             md.write_text(bu["markdown"])
             shutil.copyfile(md, exports / f"{name}-rev{rev}-bringup.md")
             p.visual("outputs", "bringup", "Bring-up guide", steps=bu["steps"], test_points=bu["test_points"],
-                     antennas=bu["antennas"], measurements=antenna_measurements(p, rev),
+                     antennas=bu["antennas"], expected_i2c=bu.get("expected_i2c") or [],
+                     measurements=antenna_measurements(p, rev),
                      url=p.file_url(exports / f"{name}-rev{rev}-bringup.md"), name=f"{name}-rev{rev}-bringup.md")
         except Exception as e:  # noqa: BLE001
             p.log("outputs", f"Bring-up guide not written: {e}")
@@ -787,6 +795,19 @@ def run_quote(p: Project, spec: dict, opts: dict | None = None) -> dict:
             q["savings"] = jsavings.find(q, spec, log=lambda s: p.log("quote", s))
         except Exception as e:  # noqa: BLE001
             p.log("quote", f"Cheaper-part search failed: {e}")
+    try:
+        from . import variants as wb_variants
+        if wb_variants.list_variants(spec):
+            rev = int(p.state.get("revision") or 1)
+            fab_dir = p.root / f"rev{rev}" / "fab"
+            cpl = next(fab_dir.glob("*-cpl.csv"), None) if fab_dir.exists() else None
+            vlist = wb_variants.build_all(spec, fab_dir, opts, cpl_path=cpl, geo=_final_geo(p),
+                                          log=lambda s: p.log("quote", s))
+            q["variants"] = [{**v, "bom_url": p.file_url(Path(v["bom"])),
+                              "cpl_url": p.file_url(Path(v["cpl"])) if v.get("cpl") else None}
+                             for v in vlist]
+    except Exception as e:  # noqa: BLE001
+        p.log("quote", f"Variant quotes failed: {e}")
     if q.get("components"):
         try:
             q["suppliers"] = jsuppliers.prices(spec, q, config.load(), log=lambda s: p.log("quote", s))

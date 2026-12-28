@@ -1,0 +1,7 @@
+* Curated linear regulator model for AMS1117-3.3 (3.3 V, 1.1 V dropout, 5 mA Iq)
+.subckt AMS1117_3V3 GND VO VI
+B_reg reg 0 V = min(3.3, max(V(VI,GND) - 1.1, 0))
+V_sense reg rs 0
+R_out rs VO 0.05
+B_in VI GND I = max(I(V_sense), 0) + 0.005 * (0.5 + 0.5*tanh((V(VI,GND)-1.0)/0.2))
+.ends AMS1117_3V3

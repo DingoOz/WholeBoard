@@ -1,0 +1,14 @@
+* Curated dual H-bridge driver model (TI DRV8833)
+.subckt DRV8833 SLEEP AOUT1 AISEN AOUT2 BOUT2 BISEN BOUT1 FAULT BIN1 BIN2 VCP VM GND VINT AIN2 AIN1
+B_en en_ok 0 V = 0.5 + 0.5*tanh((V(SLEEP,GND)-1.2)/0.1)
+I_vm VM GND 2m
+B_vint VINT GND V = min(3.3, V(VM,GND)) * V(en_ok)
+B_a1 AOUT1 GND V = V(VM,GND) * (0.5 + 0.5*tanh((V(AIN1,GND)-1.2)/0.1)) * V(en_ok)
+B_a2 AOUT2 GND V = V(VM,GND) * (0.5 + 0.5*tanh((V(AIN2,GND)-1.2)/0.1)) * V(en_ok)
+B_b1 BOUT1 GND V = V(VM,GND) * (0.5 + 0.5*tanh((V(BIN1,GND)-1.2)/0.1)) * V(en_ok)
+B_b2 BOUT2 GND V = V(VM,GND) * (0.5 + 0.5*tanh((V(BIN2,GND)-1.2)/0.1)) * V(en_ok)
+R_ais AISEN GND 100k
+R_bis BISEN GND 100k
+R_vcp VCP VM 100k
+R_flt FAULT GND 10Meg
+.ends DRV8833

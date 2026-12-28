@@ -57,7 +57,7 @@ def bom_rows(spec: dict) -> list[dict]:
     spec = design.normalise(spec)
     groups: dict[tuple, dict] = {}
     for c in spec["components"]:
-        if c.get("dnp") or design.copper_only(c.get("footprint")):
+        if design.is_dnp(c) or design.copper_only(c.get("footprint")):
             continue
         fp = libs.load_footprint(c["footprint"])
         smd_pads = tht_pads = 0
@@ -68,10 +68,13 @@ def bom_rows(spec: dict) -> list[dict]:
                 elif p.kind == "thru_hole":
                     tht_pads += 1
         key = (c.get("lcsc") or "", c.get("value") or "", c["footprint"])
-        g = groups.setdefault(key, {"lcsc": c.get("lcsc") or "", "value": c.get("value") or "",
+        g = groups.setdefault(key, {"lcsc": c.get("lcsc") or "", "alt_lcsc": c.get("alt_lcsc") or "",
+                                    "value": c.get("value") or "",
                                     "footprint": c["footprint"], "refs": [],
                                     "smd_joints": smd_pads, "tht_joints": tht_pads,
                                     "description": c.get("description") or ""})
+        if c.get("alt_lcsc") and not g["alt_lcsc"]:
+            g["alt_lcsc"] = c["alt_lcsc"]
         g["refs"].append(c["ref"])
     return list(groups.values())
 
@@ -160,6 +163,7 @@ def full_quote(spec: dict, opts: dict, log=lambda *_: None, geo: dict | None = N
             part = info.get(r["lcsc"]) if r["lcsc"] else None
             need = per * n
             line = {"refs": r["refs"], "value": r["value"], "lcsc": r["lcsc"] or None,
+                    "alt_lcsc": r.get("alt_lcsc") or None,
                     "footprint": r["footprint"].split(":")[-1], "per_board": per}
             if not part:
                 line.update({"status": "missing" if r["lcsc"] else "no LCSC number",
@@ -172,6 +176,7 @@ def full_quote(spec: dict, opts: dict, log=lambda *_: None, geo: dict | None = N
             line.update({"mpn": part["mpn"], "library_type": part["library_type"],
                          "stock": part["stock"], "order_qty": order, "unit": unit,
                          "total": round(unit * order, 4),
+                         "alt_lcsc": line.get("alt_lcsc") or part.get("alternative") or None,
                          "status": "ok" if stock_ok else "short stock"})
             comp_lines.append(line)
             comp_total += unit * order
@@ -220,8 +225,53 @@ def full_quote(spec: dict, opts: dict, log=lambda *_: None, geo: dict | None = N
     result["total"] = round(pcb_total + asm_total + comp_total + ship, 2)
     result["per_board"] = round(result["total"] / max(1, result.get("assembly", {}).get("boards", board_qty)), 2)
     result["assumptions"] = assumptions
-    result["order_url"] = "https://cart.jlcpcb.com/quote"
+    result["cart_handoff"] = cart_handoff(spec, result, opts)
+    result["order_url"] = result["cart_handoff"]["url"]
+    try:
+        from . import advisor as jadvisor
+        result["advisor"] = jadvisor.advise(spec, result, opts)
+    except Exception:  # noqa: BLE001
+        result["advisor"] = []
     return result
+
+
+def cart_handoff(spec: dict, q: dict, opts: dict, fab_files: list[dict] | None = None) -> dict:
+    """Build a JLCPCB cart handoff: deep-link URL, option checklist and clipboard summary."""
+    b = spec["board"]
+    layers = int(b["layers"])
+    w, h = float(b["width_mm"]), float(b["height_mm"])
+    thick = float(b.get("thickness_mm", 1.6))
+    qty = int(q.get("quantity") or opts.get("quantity") or 5)
+    mask = str(opts.get("solder_mask") or "green")
+    finish = str(opts.get("surface_finish") or "hasl")
+    has_imp = bool(spec.get("impedance"))
+    asm = q.get("assembly")
+    sides = "Top & Bottom" if (asm and asm.get("bottom_parts")) else ("Top only" if asm else "None")
+    checklist = [
+        {"option": "Base Material / Layers", "value": f"FR-4, {layers} layers"},
+        {"option": "Dimensions", "value": f"{w:g} × {h:g} mm"},
+        {"option": "PCB Qty", "value": str(qty)},
+        {"option": "PCB Thickness", "value": f"{thick:g} mm"},
+        {"option": "PCB Color", "value": mask.title()},
+        {"option": "Surface Finish", "value": finish.upper() if finish in ("hasl", "enig", "osp") else finish},
+        {"option": "Impedance Control", "value": "Yes (JLC04161H-7628 / match stackup)" if has_imp else "No"},
+        {"option": "PCB Assembly", "value": (
+            f"Yes — {asm['type'].title()}, {sides}, {asm['boards']} boards" if asm else "No (bare PCB only)")},
+    ]
+    if q.get("panel"):
+        pan = q["panel"]
+        checklist.append({"option": "Delivery Format", "value": f"Panel by JLCPCB ({pan.get('nx')}×{pan.get('ny')})"})
+    from urllib.parse import urlencode
+    url = "https://cart.jlcpcb.com/quote?" + urlencode({
+        "layer": layers, "qty": qty, "thickness": thick, "color": mask, "finish": finish,
+    })
+    clip = "\n".join(f"- {c['option']}: {c['value']}" for c in checklist)
+    return {
+        "url": url,
+        "checklist": checklist,
+        "files": fab_files or [],
+        "clipboard_text": f"JLCPCB Cart Options ({spec.get('name', 'board')}):\n{clip}",
+    }
 
 
 def _safe_lookup(code: str):

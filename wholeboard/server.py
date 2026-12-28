@@ -16,7 +16,7 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, auth, config, design, enclosure, mcp, ngspice, pipeline, publish, revisions, router
+from . import __version__, auth, bringup, config, design, enclosure, mcp, multiboard, ngspice, pipeline, publish, revisions, router, variants
 from .ai import agent as agent_mod
 from .ai.providers import AIError, make_session
 from .kicad import cli, libs
@@ -248,17 +248,35 @@ async def clear_projects(request: Request):
     return {"changed": mgr().set_hidden(not body.get("restore"))}
 
 
+def _clean_images(raw) -> list[dict]:
+    """Keep valid base64 PNG/JPEG/WEBP image attachments from a user request."""
+    out = []
+    for im in (raw or [])[:4]:
+        if not isinstance(im, dict):
+            continue
+        mt = str(im.get("media_type") or "image/png").lower()
+        data = str(im.get("data") or "").strip()
+        if mt not in ("image/png", "image/jpeg", "image/jpg", "image/webp") or not data or len(data) > 14_000_000:
+            continue
+        out.append({"media_type": "image/jpeg" if mt == "image/jpg" else mt, "data": data,
+                    "name": str(im.get("name") or "sketch")[:80]})
+    return out
+
+
 @app.post("/api/projects")
 async def create_project(request: Request):
     body = await request.json()
     prompt = (body.get("prompt") or "").strip()
-    if not prompt:
+    images = _clean_images(body.get("images"))
+    if not prompt and not images:
         raise HTTPException(400, "describe the board first")
+    if not prompt:
+        prompt = "Design a PCB based on the attached photograph or sketch."
     p = mgr().create(prompt)
     if body.get("driver") == "claude-code":
         _agent(p, request).adopt(prompt)
     else:
-        _agent(p, request).start(prompt)
+        _agent(p, request).start(prompt, images=images)
     return {**p.summary(), "url": f"{str(request.base_url).rstrip('/')}/#{p.id}", "lan_urls": _lan_urls(request, p.id)}
 
 
@@ -573,6 +591,97 @@ def build_firmware(pid: str):
     p.fw_thread = threading.Thread(target=pipeline.build_firmware, args=(p,), daemon=True, name=f"fw-{p.id}")
     p.fw_thread.start()
     return {"started": True}
+
+
+@app.get("/api/dfm/profiles")
+def dfm_profiles():
+    """List available company/fab DFM profiles."""
+    from .kicad import dru
+    return {"profiles": dru.list_profiles()}
+
+
+@app.get("/api/projects/{pid}/revisions/board-diff")
+def revision_board_diff(pid: str, a: int, b: int):
+    """3D / board overlay diff between two revisions: moved parts, extra tracks and outline."""
+    p = _project(pid)
+    return revisions.compare_boards(p, a, b)
+
+
+@app.post("/api/projects/{pid}/clone")
+async def clone_and_morph(pid: str, request: Request):
+    """Clone an existing project's latest spec (keeping locked kicad_edits placement) and apply a chat delta."""
+    src = _project(pid)
+    spec = src.state.get("spec")
+    if not spec:
+        raise HTTPException(409, "source project has no design spec yet")
+    body = await request.json()
+    delta = (body.get("delta") or body.get("prompt") or "").strip()
+    if not delta:
+        raise HTTPException(400, "describe what should change on the cloned board")
+    p = mgr().create(f"Cloned from {src.state.get('title', src.id)}: {delta}")
+    with p.lock:
+        p.state["spec"] = json.loads(json.dumps(spec))
+        if src.state.get("kicad_edits"):
+            p.state["kicad_edits"] = json.loads(json.dumps(src.state["kicad_edits"]))
+        p.state["cloned_from"] = src.id
+        p.save()
+    prompt = (f"This is a clone-and-morph of an existing board. Keep locked placements where they still apply.\n"
+              f"Requested change: {delta}")
+    if body.get("driver") == "claude-code":
+        _agent(p, request).adopt(prompt)
+    else:
+        _agent(p, request).start(prompt)
+    return {**p.summary(), "cloned_from": src.id, "url": f"{str(request.base_url).rstrip('/')}/#{p.id}"}
+
+
+@app.post("/api/projects/{pid}/multiboard/check")
+async def multiboard_check(pid: str, req: Request):
+    """Validate harness.json against a project's multi-board specs."""
+    p = _project(pid)
+    body = await req.json()
+    boards = body.get("boards")
+    harness = body.get("harness")
+    if boards is None or harness is None:
+        boards, harness = multiboard.load_project(p.root)
+    return multiboard.check_harness(boards, harness)
+
+
+@app.post("/api/projects/{pid}/multiboard/quote")
+async def multiboard_quote(pid: str, req: Request):
+    """Quote all boards in a multi-board product plus interconnect harness."""
+    p = _project(pid)
+    body = await req.json()
+    boards = body.get("boards")
+    harness = body.get("harness")
+    if boards is None or harness is None:
+        boards, harness = multiboard.load_project(p.root)
+    opts = body.get("options") or config.load()["jlcpcb"]
+    return await asyncio.to_thread(multiboard.quote_product, boards, harness, opts)
+
+
+@app.get("/api/projects/{pid}/variants/compare")
+def compare_project_variants(pid: str, a: str = "default", b: str = "default"):
+    """Compare two BOM variants of the current design spec."""
+    p = _project(pid)
+    spec = p.state.get("spec")
+    if not spec:
+        raise HTTPException(409, "no design spec yet")
+    return variants.compare_variants(spec, a, b)
+
+
+@app.post("/api/projects/{pid}/bringup/serial")
+async def bringup_serial(pid: str, req: Request):
+    """Evaluate a serial monitor log against the BOM's expected I2C devices and firmware banner."""
+    p = _project(pid)
+    if not p.state.get("spec"):
+        raise HTTPException(409, "no design spec yet")
+    body = await req.json()
+    log_text = str(body.get("log") or "")
+    res = bringup.evaluate_serial(p.state["spec"], log_text)
+    with p.lock:
+        p.state["bringup_serial"] = res
+        p.save()
+    return res
 
 
 @app.post("/api/projects/{pid}/report")

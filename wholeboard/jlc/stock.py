@@ -2,11 +2,68 @@
 
 from __future__ import annotations
 
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 from . import parts as jparts, savings
 from .quote import bom_rows, pricing
+
+EOL_RE = re.compile(r"\b(EOL|END\s+OF\s+LIFE|OBSOLETE|DISCONTINUED)\b", re.I)
+NRND_RE = re.compile(r"\b(NRND|NOT\s+RECOMMENDED\s+FOR\s+NEW\s+DESIGNS?|LAST\s+TIME\s+BUY|LTB)\b", re.I)
+PASSIVE_REF_RE = re.compile(r"^(R|C|L|FB|RN|RA|D|LED|TP|H|MH|FID)\d+", re.I)
+
+
+def lifecycle_flag(part: dict | None, order_qty: int = 1) -> str:
+    """Return 'eol', 'nrnd', 'low-stock', or 'ok' from JLCPCB part metadata."""
+    if not part or part == "error":
+        return "unknown"
+    text = f"{part.get('no_buy_reason') or ''} {part.get('description') or ''} {part.get('status') or ''}"
+    if EOL_RE.search(text) or (part.get("buyable") is False and not NRND_RE.search(text)):
+        return "eol"
+    if NRND_RE.search(text):
+        return "nrnd"
+    stock_n = int(part.get("stock") or 0)
+    if stock_n < max(5 * order_qty, 100):
+        return "low-stock"
+    return "ok"
+
+
+def annotate_second_sources(spec: dict, lookup_fn=None) -> list[str]:
+    """Populate `alt_lcsc` and `lifecycle` on bought components when JLCPCB lists a drop-in,
+    and return supply-chain warnings for EOL/NRND/low-stock or single-source unique parts."""
+    lookup_fn = lookup_fn or jparts.lookup
+    warnings: list[str] = []
+    for c in spec.get("components") or []:
+        if c.get("dnp"):
+            continue
+        lcsc = (c.get("lcsc") or "").strip()
+        if not lcsc:
+            continue
+        try:
+            part = lookup_fn(lcsc)
+        except Exception:  # noqa: BLE001
+            part = None
+        if isinstance(part, dict):
+            if not c.get("alt_lcsc") and part.get("alternative"):
+                c["alt_lcsc"] = str(part["alternative"])
+            flag = lifecycle_flag(part, 1)
+            c["lifecycle"] = flag
+            if flag == "eol":
+                warnings.append(f"{c['ref']} ({c.get('value') or lcsc}): part {lcsc} is EOL/discontinued"
+                                + (f" (alternate: {c['alt_lcsc']})" if c.get("alt_lcsc") else " with no second source"))
+            elif flag == "nrnd":
+                warnings.append(f"{c['ref']} ({c.get('value') or lcsc}): part {lcsc} is NRND"
+                                + (f" (alternate: {c['alt_lcsc']})" if c.get("alt_lcsc") else ""))
+            elif flag == "low-stock":
+                warnings.append(f"{c['ref']} ({c.get('value') or lcsc}): low JLCPCB stock ({part.get('stock', 0)} left)")
+        is_unique = not PASSIVE_REF_RE.match(str(c.get("ref") or ""))
+        if is_unique and not c.get("alt_lcsc") and not c.get("alt_mpn"):
+            c["single_source"] = True
+            warnings.append(f"{c['ref']} ({c.get('value') or lcsc}): unique part with no second source (alt_lcsc)")
+        else:
+            c["single_source"] = False
+    return warnings
 
 
 def _fresh(code: str):
@@ -54,6 +111,9 @@ def check(spec: dict, opts: dict, log=lambda *_: None) -> dict:
                 line["status"] = "ok"
             if part.get("alternative"):
                 line["jlc_alternative"] = part["alternative"]
+            line["alt_lcsc"] = r.get("alt_lcsc") or part.get("alternative") or None
+            line["lifecycle"] = lifecycle_flag(part, order)
+            line["single_source"] = (not any(PASSIVE_REF_RE.match(ref) for ref in r["refs"])) and not line["alt_lcsc"]
             if line["status"] == "ok" and part.get("library_type") == "extended":
                 line["note"] = f"extended part: ${asm.get('extended_part_fee', 3.0):g} feeder fee"
         lines.append(line)

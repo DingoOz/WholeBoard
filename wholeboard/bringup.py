@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from . import design
+from . import design, firmware
 
 FLASH = {
     "ESP32": "Hold BOOT, tap RESET (or plug in USB while holding BOOT), release BOOT, then `pio run -t upload`, "
@@ -202,4 +202,96 @@ def guide(spec: dict, sim_res: dict | None, budget: dict | None, fw: dict | None
             md += ["| " + " | ".join(str(c) for c in r) + " |" for r in st["table"]["rows"]]
         md.append("")
     return {"steps": steps, "antennas": [{"ref": a["ref"], "band_mhz": a["band_mhz"], "kind": a["kind"]}
-                                         for a in antennas or []], "test_points": [{"ref": r, "net": n} for n, r in tps.items()], "markdown": "\n".join(md)}
+                                         for a in antennas or []],
+            "test_points": [{"ref": r, "net": n} for n, r in tps.items()],
+            "expected_i2c": expected_i2c(spec),
+            "markdown": "\n".join(md)}
+
+
+def expected_i2c(spec: dict) -> list[dict]:
+    """I2C devices expected on the bus from the BOM, with their supply rail, decoupling cap and test pad."""
+    spec = design.normalise(spec)
+    comps = {c["ref"]: c for c in spec["components"]}
+    tps = {c["test_point_for"]: c["ref"] for c in spec["components"] if c.get("test_point_for")}
+    out = []
+    for p in firmware.detect_peripherals(spec):
+        if "address" not in p:
+            continue
+        ref = p["ref"]
+        rail = None
+        caps: list[str] = []
+        sheet = (comps.get(ref) or {}).get("sheet")
+        for n in spec["nets"]:
+            refs_on_net = {pin.split(".", 1)[0] for pin in n.get("pins") or []}
+            if ref in refs_on_net and re.match(r"^(\+?3V3|\+?5V|VDD|VCC|VBUS)", n["name"], re.I):
+                rail = n["name"]
+                for r in sorted(refs_on_net):
+                    c = comps.get(r)
+                    if c and re.match(r"^C\d+", r) and (not sheet or c.get("sheet") == sheet):
+                        caps.append(r)
+                break
+        out.append({
+            "ref": ref,
+            "value": p["value"],
+            "address": p["address"],
+            "address_hex": p["address_hex"],
+            "rail": rail or "+3V3",
+            "caps": caps[:2],
+            "test_point": tps.get(rail or "+3V3"),
+        })
+    return out
+
+
+def evaluate_serial(spec: dict, log_text: str) -> dict:
+    """Parse serial monitor output from the starter firmware and match I2C ACKs / GPIO sanity to the BOM."""
+    exp = expected_i2c(spec)
+    found_addrs = sorted({int(m.group(1), 16) for m in re.finditer(r"I2C\s+device\s+at\s+0x([0-9a-fA-F]{1,2})", log_text)})
+    fw_alive = bool(re.search(r"Hello from WholeBoard|WB_OK", log_text))
+    gpio_ok = bool(re.search(r"GPIO_OK|pressed", log_text))
+    checks: list[dict] = [
+        {"id": "firmware", "title": "Firmware running", "status": "pass" if fw_alive else "fail",
+         "detail": "Received starter firmware banner/ping over serial." if fw_alive
+                   else "No response from firmware — check USB cable, baud rate (115200) and reset button."}
+    ]
+    tick_steps: list[str] = []
+    if fw_alive:
+        tick_steps.append("Program it")
+
+    all_i2c_ok = True
+    for d in exp:
+        if d["address"] in found_addrs:
+            checks.append({"id": f"i2c_{d['ref']}", "title": f"{d['ref']} ({d['value']}) at {d['address_hex']}",
+                           "status": "pass", "detail": f"ACK received at {d['address_hex']}."})
+        else:
+            all_i2c_ok = False
+            hints = []
+            if d["caps"]:
+                hints.append(", ".join(d["caps"]))
+            tp_part = f"the {d['rail']} test pad ({d['test_point']})" if d["test_point"] else f"the {d['rail']} rail"
+            hints.append(tp_part)
+            checks.append({
+                "id": f"i2c_{d['ref']}",
+                "title": f"{d['ref']} ({d['value']}) at {d['address_hex']}",
+                "status": "fail",
+                "detail": f"{d['ref']} ({d['value']}) not ACK'ing at {d['address_hex']} — check {' and '.join(hints)}.",
+            })
+    exp_addrs = {d["address"] for d in exp}
+    extra = [f"0x{a:02X}" for a in found_addrs if a not in exp_addrs]
+    if extra:
+        checks.append({"id": "i2c_extra", "title": "Additional I²C devices", "status": "info",
+                       "detail": "Also responded on I²C: " + ", ".join(extra) + "."})
+    if exp and all_i2c_ok:
+        tick_steps.append("Interfaces")
+    elif not exp and found_addrs:
+        tick_steps.append("Interfaces")
+    if gpio_ok:
+        checks.append({"id": "gpio", "title": "GPIO / LED / button check", "status": "pass",
+                       "detail": "Firmware reported GPIO sanity OK."})
+        tick_steps.append("Signals and indicators")
+    return {
+        "firmware_alive": fw_alive,
+        "found_addresses": [f"0x{a:02X}" for a in found_addrs],
+        "checks": checks,
+        "tick_steps": tick_steps,
+        "ok": fw_alive and all_i2c_ok,
+    }

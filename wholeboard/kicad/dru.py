@@ -13,16 +13,59 @@ import json
 import math
 from pathlib import Path
 
-CAPS_FILE = Path(__file__).resolve().parent.parent / "jlc" / "capabilities.json"
+CAPS_DIR = Path(__file__).resolve().parent.parent / "jlc"
+CAPS_FILE = CAPS_DIR / "capabilities.json"
 
 
-def capabilities() -> dict:
+def list_profiles() -> list[dict]:
+    """List available DFM profiles (capabilities.json plus any named *.json profiles next to it or in ~/.wholeboard/profiles/)."""
+    out = [{"id": "jlcpcb", "name": "JLCPCB", "path": str(CAPS_FILE)}]
+    for d in (CAPS_DIR, Path.home() / ".wholeboard" / "profiles"):
+        if not d.is_dir():
+            continue
+        for f in sorted(d.glob("*.json")):
+            if f.name in ("capabilities.json", "pricing.json"):
+                continue
+            try:
+                data = json.loads(f.read_text())
+                if "layers" in data and "any" in data:
+                    out.append({"id": f.stem, "name": data.get("name") or f.stem, "path": str(f)})
+            except (OSError, ValueError):
+                continue
+    return out
+
+
+def capabilities(profile: str | None = None) -> dict:
+    if not profile or str(profile).lower() in ("jlcpcb", "default"):
+        return json.loads(CAPS_FILE.read_text())
+    p = Path(str(profile))
+    for cand in (p, CAPS_DIR / f"{profile}.json", Path.home() / ".wholeboard" / "profiles" / f"{profile}.json"):
+        if cand.exists() and cand.is_file():
+            return json.loads(cand.read_text())
     return json.loads(CAPS_FILE.read_text())
 
 
-def limits(layers: int, thickness_mm: float = 1.6) -> dict:
-    """JLCPCB's limits for a board, merged into one dict."""
-    C = capabilities()
+def check_profile(spec: dict, profile: str | None = None) -> list[str]:
+    """Check profile-specific rules (such as forbidden_packages like '0402') against a spec."""
+    prof = profile or (spec.get("rules") or {}).get("dfm_profile")
+    C = capabilities(prof)
+    forbidden = [str(x).upper() for x in (C.get("forbidden_packages") or [])]
+    if not forbidden:
+        return []
+    label = C.get("name") or prof or "DFM profile"
+    errs: list[str] = []
+    for c in spec.get("components") or []:
+        fp = str(c.get("footprint") or "").upper()
+        for pkg in forbidden:
+            if f"_{pkg}_" in fp or fp.endswith(f"_{pkg}") or pkg in fp.split(":"):
+                errs.append(f"{c['ref']}: footprint {c.get('footprint')} uses package {pkg}, forbidden by {label}")
+                break
+    return errs
+
+
+def limits(layers: int, thickness_mm: float = 1.6, profile: str | None = None) -> dict:
+    """Manufacturing limits for a board under the chosen DFM profile (defaults to JLCPCB)."""
+    C = capabilities(profile)
     key = "2" if layers <= 2 else ("4" if layers <= 4 else "6")
     out = {**C["any"], **C["layers"][key]}
     # a drill must be at least the board thickness over the aspect ratio
@@ -35,9 +78,12 @@ def _mm(v: float) -> str:
     return f"{v:g}mm"
 
 
-def text(layers: int, thickness_mm: float = 1.6, edge_clearance_mm: float | None = None) -> str:
+def text(layers: int, thickness_mm: float = 1.6, edge_clearance_mm: float | None = None,
+         profile: str | None = None) -> str:
     """The .kicad_dru file's contents."""
-    L = limits(layers, thickness_mm)
+    C = capabilities(profile)
+    fab_name = C.get("name") or "JLCPCB"
+    L = limits(layers, thickness_mm, profile)
     edge = max(L["edge_clearance"], edge_clearance_mm or 0)
     # No copper clearance rule: a custom clearance rule replaces the net classes' clearance in KiCad (and in
     # TraceMaker), so JLCPCB's 0.09 mm would undercut a 0.15 mm class. The board minimum (min_clearance in the
@@ -64,11 +110,11 @@ def text(layers: int, thickness_mm: float = 1.6, edge_clearance_mm: float | None
         ("Silkscreen text thickness", "A.Type == 'Text' || A.Type == 'Text Box'",
          f"(constraint text_thickness (min {_mm(L['min_text_thickness'])}))", '"?.Silkscreen"'),
     ]
-    lines = [f"# JLCPCB manufacturing limits for a {layers}-layer, {thickness_mm:g} mm board.",
-             "# Written by WholeBoard from wholeboard/jlc/capabilities.json; edit that file, not this one.",
+    lines = [f"# {fab_name} manufacturing limits for a {layers}-layer, {thickness_mm:g} mm board.",
+             "# Written by WholeBoard from the active DFM profile; edit the profile JSON, not this file.",
              "(version 1)"]
     for name, cond, constraint, layer in rules:
-        lines.append(f'(rule "JLCPCB: {name}"')
+        lines.append(f'(rule "{fab_name}: {name}"')
         if layer:
             lines.append(f"  (layer {layer})")
         if cond:
@@ -81,7 +127,9 @@ def write(spec: dict, out_dir: Path) -> Path:
     b = spec["board"]
     path = out_dir / f"{spec['name']}.kicad_dru"
     from .. import mains
-    body = text(int(b["layers"]), float(b.get("thickness_mm") or 1.6), (spec.get("rules") or {}).get("edge_clearance_mm"))
+    rules = spec.get("rules") or {}
+    body = text(int(b["layers"]), float(b.get("thickness_mm") or 1.6),
+                rules.get("edge_clearance_mm"), rules.get("dfm_profile"))
     extra = mains.dru_rules(spec)
     path.write_text(body + ("\n".join(extra) + "\n" if extra else ""), encoding="utf-8")
     return path

@@ -49,9 +49,13 @@ def test_generated_sidecar_puts_labels_on_pins_across_sheets(tmp_path):
         pins = {(i["ref"], i["pin"]) for i in items if i["k"] == "pin"}
         assert pins == {tuple(p.split(".", 1)) for p in n["pins"]}, n["name"]
         labels = {(i["s"], i["x"], i["y"]) for i in items if i["k"].endswith("label")}
-        for i in items:            # every pin has its label at its connection point
+        wire_pts = {(i["s"], round(i["x"], 2), round(i["y"], 2)) for i in items if i["k"] == "wire"} | {
+            (i["s"], round(i["x2"], 2), round(i["y2"], 2)) for i in items if i["k"] == "wire"
+        }
+        for i in items:            # every pin has a label or a wire endpoint at its connection point
             if i["k"] == "pin":
-                assert (i["s"], i["x"], i["y"]) in labels
+                pt = (i["s"], round(i["x"], 2), round(i["y"], 2))
+                assert (i["s"], i["x"], i["y"]) in labels or pt in wire_pts
                 assert (i["x2"], i["y2"]) != (i["x"], i["y"])
         assert data["nets"][n["name"]]["power"] == (n["name"] in power)
     # a signal net shared by both sheets reaches the main sheet through the Power sheet's sheet pin

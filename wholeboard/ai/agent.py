@@ -29,7 +29,12 @@ voltage, connectors, size limits, quantities, interfaces, must-use parts), ask w
 before designing. Ask only what matters, one question per call, offering options when you \
 can. Do not ask about things you can decide sensibly yourself; state those assumptions instead. \
 Unless the user already said, ask whether they want a 3D-printable enclosure, and if so whether \
-the board should screw into it (then add mounting holes).
+the board should screw into it (then add mounting holes). If the request includes a photograph, \
+breadboard picture or sketch, treat the image as a hint (not a literal netlist): identify likely \
+blocks, connectors and constraints, then ask the usual questions before submitting a spec with \
+real JLCPCB parts and known blocks. If the request implies multiple SKUs \
+(for example "with and without the radio" or "optional PoE"), ask about the variants and define \
+them under top-level `"variants": {"no_radio": {"name": "No Radio", "dnp": [...]}}` on the spec.
 2. Choose the architecture and parts. Start from proven building blocks: call list_blocks, then \
 block_info for the ones you need (USB-C input, regulators, ESP32/RP2040 modules, chargers, CAN/RS-485, \
 Qwiic, LEDs, buttons). A block brings its parts, support parts and wiring, already checked against KiCad's \
@@ -41,7 +46,9 @@ for ICs, symbol_info: nets connect FOOTPRINT PAD NAMES, so map every IC pin name
 number from the symbol (KiCad symbol pin numbers equal footprint pad names).
 3. Write the design, including a "simulation" section: the supplies (voltage, kind, current \
 limit, battery capacity) and "expect" entries for what the circuit must do (rail voltages, \
-oscillator frequency, LED currents, filter gain). Call simulate to check the circuit in ngspice \
+oscillator frequency, LED currents, filter gain). While searching parts, also record a second \
+source (`alt_lcsc`) on each bought part when a drop-in exists (especially MCU modules, connectors \
+and unique ICs). Call simulate to check the circuit in ngspice \
 in seconds; fix every problem it reports (overloaded resistors, LED overcurrent, regulator \
 dropout or overheating, parts outside their supply range, failed expectations). Then call \
 submit_design. It validates the spec, draws the schematic and runs KiCad's ERC, simulates, \
@@ -328,8 +335,12 @@ class Agent:
         self.outside = False
 
     # ------------------------------------------------------------ lifecycle
-    def start(self, user_text: str) -> None:
+    def start(self, user_text: str, images: list[dict] | None = None) -> None:
         p = self.p
+        images = [im for im in (images or []) if isinstance(im, dict) and im.get("data")]
+        if images and not config.load()["ai"].get("vision", True):
+            images = []
+            p.chat("system", "Attached image skipped because AI vision is turned off in Settings.")
         if p.state.get("driver") == "claude-code" and time.time() - p.state.get("driver_seen", 0) < 1800:
             # Claude Code is designing this board: it reads the message with its next tool result
             with p.lock:
@@ -344,9 +355,10 @@ class Agent:
                 p.chat("user", user_text)
                 return
             p.cancel.clear()
-            p.worker = threading.Thread(target=self._run, args=(user_text,), daemon=True,
+            p.worker = threading.Thread(target=self._run, args=(user_text, images), daemon=True,
                                         name=f"agent-{p.id}")
-        p.chat("user", user_text)
+        note = f" (+{len(images)} image{'s' if len(images) != 1 else ''})" if images else ""
+        p.chat("user", user_text + note)
         p.worker.start()
 
     def _new_session(self):
@@ -366,7 +378,7 @@ class Agent:
                 f"{self.p.state.get('revision')}, is below; carry on from where you were.)\n```json\n"
                 f"{json.dumps(spec)}\n```")
 
-    def _run(self, user_text: str) -> None:
+    def _run(self, user_text: str, images: list[dict] | None = None) -> None:
         p = self.p
         try:
             if p.session is None:
@@ -378,7 +390,7 @@ class Agent:
             p.set_status("running", f"Working with {p.session.label}")
             if p.state["steps"]["brief"]["status"] == "pending":
                 p.step("brief", "running", "Reading the request")
-            p.session.add_user(user_text)
+            p.session.add_user(user_text, images=images or None)
             self._loop()
         except pipeline.Cancelled:
             p.set_status("stopped", "Stopped by the user")

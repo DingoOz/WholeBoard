@@ -98,6 +98,14 @@ def normalise(spec: dict) -> dict:
 COPPER_ONLY = ("MountingHole", "TestPoint", "Fiducial", "NetTie", "Jumper:SolderJumper")
 
 
+def is_dnp(comp: dict, variant: str = "default") -> bool:
+    """Whether a component is Do-Not-Populate in the given variant (handles bool or per-variant dict)."""
+    d = comp.get("dnp")
+    if isinstance(d, dict):
+        return bool(d.get(variant, d.get("default", False)))
+    return bool(d)
+
+
 def copper_only(footprint: str | None) -> bool:
     return str(footprint or "").startswith(COPPER_ONLY)
 
@@ -281,8 +289,12 @@ def validate(spec: dict) -> Report:
         fps[ref] = fp
         x0, y0, x1, y1 = fp.courtyard
         area += (x1 - x0) * (y1 - y0)
-        if not c.get("lcsc") and not c.get("dnp") and not copper_only(fid):
+        if not c.get("lcsc") and not is_dnp(c) and not copper_only(fid):
             rep.warnings.append(f"{ref}: no LCSC part number, so JLCPCB cannot assemble or price it")
+
+    if (spec.get("rules") or {}).get("dfm_profile"):
+        from .kicad import dru
+        rep.errors.extend(dru.check_profile(spec))
 
     used: dict[str, str] = {}
     names: set[str] = set()

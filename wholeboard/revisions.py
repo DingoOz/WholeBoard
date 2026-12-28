@@ -148,3 +148,65 @@ def load(p: Project, rev: int) -> dict:
     if spec is None:
         raise KeyError(f"revision {rev} not found")
     return spec
+
+
+def _board_geo(p: Project, rev: int) -> dict:
+    """Read board geometry for revision `rev` (from routed/placed .kicad_pcb, or fall back to design.json)."""
+    rdir = p.root / f"rev{int(rev)}"
+    pcbs = sorted(rdir.glob("*-routed.kicad_pcb")) or sorted(rdir.glob("*.kicad_pcb"))
+    if pcbs:
+        from .kicad import geometry
+        try:
+            return geometry.read(pcbs[0])
+        except Exception:  # noqa: BLE001
+            pass
+    spec = _spec(rdir) or {}
+    b = spec.get("board") or {}
+    fps = []
+    for c in spec.get("components") or []:
+        pl = c.get("placement") or {}
+        if "x_mm" in pl and "y_mm" in pl:
+            fps.append({"ref": c["ref"], "x": float(pl["x_mm"]), "y": float(pl["y_mm"]),
+                        "rot": float(pl.get("rotation") or 0), "side": "B.Cu" if pl.get("side") == "bottom" else "F.Cu"})
+    return {"outline": {"w": float(b.get("width_mm") or 0), "h": float(b.get("height_mm") or 0)},
+            "footprints": fps, "tracks": [], "vias": []}
+
+
+def compare_boards(p: Project, rev_a: int, rev_b: int) -> dict:
+    """3D / board overlay diff between two revisions: moved parts, added/removed parts, extra tracks and outline."""
+    ga, gb = _board_geo(p, rev_a), _board_geo(p, rev_b)
+    fa = {f["ref"]: f for f in ga.get("footprints") or []}
+    fb = {f["ref"]: f for f in gb.get("footprints") or []}
+    moved = []
+    for ref in sorted(set(fa) & set(fb), key=_ref_key):
+        a, b = fa[ref], fb[ref]
+        dx, dy = float(b.get("x", 0)) - float(a.get("x", 0)), float(b.get("y", 0)) - float(a.get("y", 0))
+        drot = (float(b.get("rot", 0)) - float(a.get("rot", 0))) % 360
+        dist = (dx * dx + dy * dy) ** 0.5
+        if dist > 0.05 or drot > 0.5 or a.get("side") != b.get("side"):
+            moved.append({"ref": ref,
+                          "from": {"x": a.get("x", 0), "y": a.get("y", 0), "rot": a.get("rot", 0), "side": a.get("side", "F.Cu")},
+                          "to": {"x": b.get("x", 0), "y": b.get("y", 0), "rot": b.get("rot", 0), "side": b.get("side", "F.Cu")},
+                          "delta_mm": round(dist, 2)})
+
+    def _trk_key(t: dict) -> tuple:
+        a, b = t.get("a") or [0, 0], t.get("b") or [0, 0]
+        p1, p2 = (round(float(a[0]), 2), round(float(a[1]), 2)), (round(float(b[0]), 2), round(float(b[1]), 2))
+        if p2 < p1:
+            p1, p2 = p2, p1
+        return (t.get("layer", ""), t.get("net", ""), p1, p2)
+
+    ta = {_trk_key(t): t for t in ga.get("tracks") or []}
+    tb = {_trk_key(t): t for t in gb.get("tracks") or []}
+    oa, ob = ga.get("outline") or {}, gb.get("outline") or {}
+    outline_a = [round(float(oa.get("w") or 0), 2), round(float(oa.get("h") or 0), 2)]
+    outline_b = [round(float(ob.get("w") or 0), 2), round(float(ob.get("h") or 0), 2)]
+    return {
+        "rev_a": rev_a, "rev_b": rev_b,
+        "outline": {"a": outline_a, "b": outline_b, "changed": outline_a != outline_b},
+        "moved_parts": moved,
+        "added_parts": [fb[r] for r in sorted(set(fb) - set(fa), key=_ref_key)],
+        "removed_parts": [fa[r] for r in sorted(set(fa) - set(fb), key=_ref_key)],
+        "added_tracks": [tb[k] for k in set(tb) - set(ta)],
+        "removed_tracks": [ta[k] for k in set(ta) - set(tb)],
+    }

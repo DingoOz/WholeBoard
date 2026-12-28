@@ -178,43 +178,290 @@ def _pins_h(rows: list[dict], fam: tuple, mcu: dict, spec: dict) -> str:
     return "\n".join(out) + "\n"
 
 
-def _main_cpp(rows: list[dict], fam: tuple) -> str:
+def _net_of_pin(spec: dict, ref: str, pad_or_name: str) -> str | None:
+    target = f"{ref}.{pad_or_name}".upper()
+    for n in spec.get("nets") or []:
+        for p in n.get("pins") or []:
+            if p.upper() == target:
+                return n["name"]
+    return None
+
+
+def _pins_for_ref(spec: dict, ref: str, rows: list[dict]) -> dict[str, str]:
+    """Map net names connected to `ref` to the MCU's PIN_* macro names."""
+    by_net = {r["net"]: r["macro"] for r in rows}
+    found: dict[str, str] = {}
+    for n in spec.get("nets") or []:
+        if any(p.split(".", 1)[0] == ref for p in n.get("pins") or []):
+            if n["name"] in by_net:
+                found[n["name"]] = by_net[n["name"]]
+    return found
+
+
+def detect_peripherals(spec: dict, rows: list[dict] | None = None) -> list[dict]:
+    """Detect known BOM peripherals (sensors, transceivers, motor drivers, Qwiic) and their wired MCU pins."""
+    rows = rows or []
+    periphs: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for c in spec.get("components") or []:
+        if c.get("dnp"):
+            continue
+        ref = c.get("ref", "")
+        text = " ".join(str(c.get(k) or "") for k in ("value", "mpn", "symbol", "description")).upper()
+        wired = _pins_for_ref(spec, ref, rows)
+        if re.search(r"\bBME280\b|\bBMP280\b", text):
+            # SDO (pad 5 on Bosch LGA-8) tied to VDD/3V3 selects 0x77, GND selects 0x76
+            sdo_net = _net_of_pin(spec, ref, "5") or ""
+            addr = 0x77 if re.search(r"3V3|VDD|VCC", sdo_net, re.I) else 0x76
+            key = ("bme280", ref)
+            if key not in seen:
+                seen.add(key)
+                periphs.append({"kind": "bme280", "ref": ref, "value": c.get("value") or "BME280",
+                                "address": addr, "address_hex": f"0x{addr:02X}",
+                                "label": f"{ref} BME280 (I²C 0x{addr:02X})", "pins": wired})
+        elif re.search(r"\bSHT4[015]\b", text):
+            addr = 0x44
+            key = ("sht40", ref)
+            if key not in seen:
+                seen.add(key)
+                periphs.append({"kind": "sht40", "ref": ref, "value": c.get("value") or "SHT40",
+                                "address": addr, "address_hex": f"0x{addr:02X}",
+                                "label": f"{ref} SHT40 (I²C 0x{addr:02X})", "pins": wired})
+        elif re.search(r"\bSN65HVD230\b|\bTJA1050\b|\bMCP2551\b|\bTCAN1051\b", text):
+            tx = next((m for net, m in wired.items() if re.search(r"TX", net, re.I)), None)
+            rx = next((m for net, m in wired.items() if re.search(r"RX", net, re.I)), None)
+            key = ("can", ref)
+            if key not in seen:
+                seen.add(key)
+                periphs.append({"kind": "can", "ref": ref, "value": c.get("value") or "SN65HVD230",
+                                "label": f"{ref} CAN ({c.get('value') or 'SN65HVD230'})",
+                                "pins": {"tx": tx, "rx": rx, **wired}})
+        elif re.search(r"\bSP3485\b|\bMAX485\b|\bMAX3485\b", text):
+            tx = next((m for net, m in wired.items() if re.search(r"TX|DI", net, re.I)), None)
+            rx = next((m for net, m in wired.items() if re.search(r"RX|RO", net, re.I)), None)
+            de = next((m for net, m in wired.items() if re.search(r"DE|RE|DIR", net, re.I)), None)
+            key = ("rs485", ref)
+            if key not in seen:
+                seen.add(key)
+                periphs.append({"kind": "rs485", "ref": ref, "value": c.get("value") or "SP3485",
+                                "label": f"{ref} RS-485 ({c.get('value') or 'SP3485'})",
+                                "pins": {"tx": tx, "rx": rx, "de": de, **wired}})
+        elif re.search(r"\bDRV8833\b", text):
+            pwm_pins = [m for net, m in wired.items() if re.search(r"IN[12]|AIN|BIN|MOT|PWM", net, re.I)]
+            slp = next((m for net, m in wired.items() if re.search(r"SLEEP|SLP", net, re.I)), None)
+            flt = next((m for net, m in wired.items() if re.search(r"FAULT|FLT", net, re.I)), None)
+            key = ("drv8833", ref)
+            if key not in seen:
+                seen.add(key)
+                periphs.append({"kind": "drv8833", "ref": ref, "value": c.get("value") or "DRV8833",
+                                "label": f"{ref} DRV8833 motor driver",
+                                "pins": {"pwm": pwm_pins, "sleep": slp, "fault": flt, **wired}})
+        elif re.search(r"\bQWIIC\b|\bSTEMMA\b", text):
+            key = ("qwiic", ref)
+            if key not in seen:
+                seen.add(key)
+                periphs.append({"kind": "qwiic", "ref": ref, "value": c.get("value") or "Qwiic",
+                                "label": f"{ref} Qwiic I²C port", "pins": wired})
+    return periphs
+
+
+def _main_cpp(rows: list[dict], fam: tuple, peripherals: list[dict] | None = None) -> str:
+    peripherals = peripherals or []
     by = lambda role: [r for r in rows if r["role"] == role]
     leds, buttons, analog = by("led") + by("pwm"), by("button"), by("analog")
     sda, scl = (by("i2c_sda") or [None])[0], (by("i2c_scl") or [None])[0]
     tx, rx = (by("uart_tx") or [None])[0], (by("uart_rx") or [None])[0]
     pixels = by("ws2812")
+    bmes = [p for p in peripherals if p["kind"] == "bme280"]
+    shts = [p for p in peripherals if p["kind"] == "sht40"]
+    cans = [p for p in peripherals if p["kind"] == "can"]
+    rs485s = [p for p in peripherals if p["kind"] == "rs485"]
+    motors = [p for p in peripherals if p["kind"] == "drv8833"]
+    use_wire = bool((sda and scl) or bmes or shts or any(p["kind"] == "qwiic" for p in peripherals))
+
     inc = ["#include <Arduino.h>", '#include "pins.h"']
-    if sda and scl:
+    if use_wire:
         inc.append("#include <Wire.h>")
+    if cans and fam[0].startswith("esp32"):
+        inc.append('#include "driver/twai.h"')
+
+    helpers: list[str] = []
+    if use_wire:
+        helpers += [
+            "static void scanI2C() {",
+            "  for (uint8_t a = 1; a < 127; a++) {",
+            "    Wire.beginTransmission(a);",
+            "    if (Wire.endTransmission() == 0) {",
+            '      Serial.print("I2C device at 0x");',
+            "      if (a < 16) Serial.print('0');",
+            "      Serial.println(a, HEX);",
+            "    }",
+            "  }",
+            '  Serial.println("I2C_SCAN_DONE");',
+            "}",
+            "",
+        ]
+    if bmes:
+        helpers += [
+            "static void readBME280(uint8_t addr, const char* ref) {",
+            "  Wire.beginTransmission(addr); Wire.write(0xD0);",
+            "  if (Wire.endTransmission(false) != 0 || Wire.requestFrom(addr, (uint8_t)1) != 1) {",
+            '    Serial.print(ref); Serial.println(" BME280: no ACK"); return;',
+            "  }",
+            "  uint8_t id = Wire.read();",
+            "  // Trigger forced measurement (ctrl_hum=1x, ctrl_meas=1x T/P forced)",
+            "  Wire.beginTransmission(addr); Wire.write(0xF2); Wire.write(0x01); Wire.endTransmission();",
+            "  Wire.beginTransmission(addr); Wire.write(0xF4); Wire.write(0x25); Wire.endTransmission();",
+            "  delay(15);",
+            "  Wire.beginTransmission(addr); Wire.write(0xF7);",
+            "  if (Wire.endTransmission(false) == 0 && Wire.requestFrom(addr, (uint8_t)8) == 8) {",
+            "    uint32_t rawP = ((uint32_t)Wire.read() << 12) | ((uint32_t)Wire.read() << 4) | (Wire.read() >> 4);",
+            "    uint32_t rawT = ((uint32_t)Wire.read() << 12) | ((uint32_t)Wire.read() << 4) | (Wire.read() >> 4);",
+            "    uint16_t rawH = ((uint16_t)Wire.read() << 8) | Wire.read();",
+            '    Serial.print(ref); Serial.print(" BME280 id=0x"); Serial.print(id, HEX);',
+            '    Serial.print(" rawT="); Serial.print(rawT); Serial.print(" rawP="); Serial.print(rawP);',
+            '    Serial.print(" rawH="); Serial.println(rawH);',
+            "  }",
+            "}",
+            "",
+        ]
+    if shts:
+        helpers += [
+            "static void readSHT40(uint8_t addr, const char* ref) {",
+            "  Wire.beginTransmission(addr); Wire.write(0xFD);",
+            "  if (Wire.endTransmission() != 0) {",
+            '    Serial.print(ref); Serial.println(" SHT40: no ACK"); return;',
+            "  }",
+            "  delay(10);",
+            "  if (Wire.requestFrom(addr, (uint8_t)6) == 6) {",
+            "    uint16_t rawT = ((uint16_t)Wire.read() << 8) | Wire.read(); Wire.read();",
+            "    uint16_t rawH = ((uint16_t)Wire.read() << 8) | Wire.read(); Wire.read();",
+            "    float tempC = -45.0f + 175.0f * (float)rawT / 65535.0f;",
+            "    float rh = -6.0f + 125.0f * (float)rawH / 65535.0f;",
+            '    Serial.print(ref); Serial.print(" SHT40 T="); Serial.print(tempC, 2);',
+            '    Serial.print(" C RH="); Serial.print(rh, 1); Serial.println(" %");',
+            "  }",
+            "}",
+            "",
+        ]
+    if cans and fam[0].startswith("esp32"):
+        c0 = cans[0]
+        ctx, crx = c0["pins"].get("tx"), c0["pins"].get("rx")
+        if ctx and crx:
+            helpers += [
+                "static void canEchoTest() {",
+                "  twai_message_t msg = {}; msg.identifier = 0x123; msg.data_length_code = 4;",
+                "  msg.data[0] = 'W'; msg.data[1] = 'B'; msg.data[2] = 0x01; msg.data[3] = 0x02;",
+                "  esp_err_t r = twai_transmit(&msg, pdMS_TO_TICKS(50));",
+                '  Serial.println(r == ESP_OK ? "CAN_TX_OK" : "CAN_TX_TIMEOUT");',
+                "}",
+                "",
+            ]
+    if rs485s:
+        r0 = rs485s[0]
+        de = r0["pins"].get("de")
+        helpers += [
+            "static void rs485EchoTest() {",
+            *(["  digitalWrite(" + de + ", HIGH); delay(1);"] if de else []),
+            '  Serial1.println("WB_RS485_PING"); Serial1.flush();',
+            *(["  delay(1); digitalWrite(" + de + ", LOW);"] if de else []),
+            '  Serial.println("RS485_TX_OK");',
+            "}",
+            "",
+        ]
+    if motors:
+        m0 = motors[0]
+        pwms = m0["pins"].get("pwm") or []
+        slp = m0["pins"].get("sleep")
+        helpers += [
+            "static void motorPulseTest() {",
+            *(["  digitalWrite(" + slp + ", HIGH);"] if slp else []),
+            *[f"  analogWrite({p}, 128);" for p in pwms[:2]],
+            "  delay(200);",
+            *[f"  analogWrite({p}, 0);" for p in pwms[:2]],
+            '  Serial.println("MOTOR_PULSE_OK");',
+            "}",
+            "",
+        ]
+
     setup = ["  Serial.begin(115200);", "  delay(500);", '  Serial.println("Hello from WholeBoard");']
     for r in leds:
         setup.append(f"  pinMode({r['macro']}, OUTPUT);")
     for r in buttons:
         setup.append(f"  pinMode({r['macro']}, INPUT_PULLUP);")
-    if sda and scl:
-        if fam[0].startswith("esp32"):
+    if use_wire:
+        if sda and scl and fam[0].startswith("esp32"):
             setup.append(f"  Wire.begin({sda['macro']}, {scl['macro']});")
-        elif fam[0].startswith("rp2"):
+        elif sda and scl and fam[0].startswith("rp2"):
             setup += [f"  Wire.setSDA({sda['macro']});", f"  Wire.setSCL({scl['macro']});", "  Wire.begin();"]
         else:
-            setup.append(f"  Wire.begin();  // the hardware I2C pins: {sda['macro']}, {scl['macro']}")
-        setup += ["", "  // List the I2C devices on the bus.", "  for (uint8_t a = 1; a < 127; a++) {",
-                  "    Wire.beginTransmission(a);", "    if (Wire.endTransmission() == 0) {",
-                  '      Serial.print("I2C device at 0x"); Serial.println(a, HEX);', "    }", "  }"]
-    if tx and rx and fam[0].startswith("esp32"):
+            setup.append("  Wire.begin();")
+        setup.append("  scanI2C();")
+    for p in bmes:
+        setup.append(f'  readBME280({p["address_hex"]}, "{p["ref"]}");')
+    for p in shts:
+        setup.append(f'  readSHT40({p["address_hex"]}, "{p["ref"]}");')
+    for c0 in cans:
+        ctx, crx = c0["pins"].get("tx"), c0["pins"].get("rx")
+        if ctx and crx and fam[0].startswith("esp32"):
+            setup += [
+                f"  twai_general_config_t g_cfg = TWAI_GENERAL_CONFIG_DEFAULT((gpio_num_t){ctx}, (gpio_num_t){crx}, TWAI_MODE_NORMAL);",
+                "  twai_timing_config_t t_cfg = TWAI_TIMING_CONFIG_500KBITS();",
+                "  twai_filter_config_t f_cfg = TWAI_FILTER_CONFIG_ACCEPT_ALL();",
+                "  if (twai_driver_install(&g_cfg, &t_cfg, &f_cfg) == ESP_OK && twai_start() == ESP_OK) {",
+                '    Serial.println("CAN_READY");',
+                "  }",
+            ]
+    for r0 in rs485s:
+        rtx, rrx, rde = r0["pins"].get("tx"), r0["pins"].get("rx"), r0["pins"].get("de")
+        if rde:
+            setup += [f"  pinMode({rde}, OUTPUT);", f"  digitalWrite({rde}, LOW);"]
+        if rtx and rrx and fam[0].startswith("esp32"):
+            setup.append(f"  Serial1.begin(9600, SERIAL_8N1, {rrx}, {rtx});")
+    for m0 in motors:
+        slp = m0["pins"].get("sleep")
+        flt = m0["pins"].get("fault")
+        if slp:
+            setup += [f"  pinMode({slp}, OUTPUT);", f"  digitalWrite({slp}, HIGH);"]
+        if flt:
+            setup.append(f"  pinMode({flt}, INPUT_PULLUP);")
+        for p in m0["pins"].get("pwm") or []:
+            setup.append(f"  pinMode({p}, OUTPUT);")
+    if tx and rx and fam[0].startswith("esp32") and not rs485s:
         setup.append(f"  Serial1.begin(115200, SERIAL_8N1, {rx['macro']}, {tx['macro']});")
     if pixels:
         setup.append(f"  // {pixels[0]['macro']} drives addressable LEDs: add the Adafruit NeoPixel library to lib_deps.")
-    loop = ["  static uint32_t last = 0;", "  static bool on = false;", "  if (millis() - last >= 500) {",
-            "    last = millis();", "    on = !on;"]
+
+    # Tiny serial CLI for desk bring-up
+    cli = [
+        "  if (Serial.available()) {",
+        "    String cmd = Serial.readStringUntil('\\n'); cmd.trim();",
+        '    if (cmd == "ping") { Serial.println("WB_OK"); }',
+        '    else if (cmd == "help") { Serial.println("Commands: ping, scan, read, gpio, can, rs485, motor"); }',
+        *(['    else if (cmd == "scan") { scanI2C(); }'] if use_wire else []),
+        *(['    else if (cmd == "read") { ' + " ".join(
+            [f'readBME280({p["address_hex"]}, "{p["ref"]}");' for p in bmes] +
+            [f'readSHT40({p["address_hex"]}, "{p["ref"]}");' for p in shts]
+        ) + ' }'] if (bmes or shts) else []),
+        '    else if (cmd == "gpio") { Serial.println("GPIO_OK"); }',
+        *(['    else if (cmd == "can") { canEchoTest(); }'] if (cans and fam[0].startswith("esp32") and cans[0]["pins"].get("tx") and cans[0]["pins"].get("rx")) else []),
+        *(['    else if (cmd == "rs485") { rs485EchoTest(); }'] if rs485s else []),
+        *(['    else if (cmd == "motor") { motorPulseTest(); }'] if motors else []),
+        "  }",
+    ]
+
+    loop = cli + [
+        "  static uint32_t last = 0;", "  static bool on = false;", "  if (millis() - last >= 500) {",
+        "    last = millis();", "    on = !on;",
+    ]
     loop += [f"    digitalWrite({r['macro']}, on);" for r in leds]
     loop += [f'    Serial.print("{r["macro"]} = "); Serial.println(analogRead({r["macro"]}));' for r in analog]
     loop.append("  }")
     for r in buttons:
         loop += [f"  if (digitalRead({r['macro']}) == LOW) {{", f'    Serial.println("{r["net"]} pressed");',
                  "    delay(200);", "  }"]
-    return ("\n".join(inc) + "\n\n// Starter code: blinks the LEDs, reports buttons and analog inputs, and scans I2C.\n"
+    return ("\n".join(inc) + "\n\n" + ("\n".join(helpers) + "\n" if helpers else "") +
+            "// Starter code: BOM peripheral drivers, serial bring-up CLI, LED blink, buttons and I2C scan.\n"
             "void setup() {\n" + "\n".join(setup) + "\n}\n\nvoid loop() {\n" + "\n".join(loop) + "\n}\n")
 
 
@@ -225,21 +472,25 @@ def generate(spec: dict, out_dir: Path) -> dict | None:
         return None
     mcu, fam = found[0]
     rows, notes = pin_map(spec, mcu, fam[0])
+    peripherals = detect_peripherals(spec, rows)
     if out_dir.exists():
         shutil.rmtree(out_dir)
     (out_dir / "src").mkdir(parents=True)
     (out_dir / "include").mkdir()
     (out_dir / "platformio.ini").write_text(_ini(fam, mcu))
     (out_dir / "include" / "pins.h").write_text(_pins_h(rows, fam, mcu, spec))
-    (out_dir / "src" / "main.cpp").write_text(_main_cpp(rows, fam))
+    (out_dir / "src" / "main.cpp").write_text(_main_cpp(rows, fam, peripherals))
     table = "\n".join(f"| {r['macro']} | {r['gpio']} | {r['pad']} | {r['pin_name']} | {r['net']} | {r['role']} | "
                       f"{', '.join(r['connects'])} |" for r in rows)
+    periph_md = ("\n## Generated peripheral drivers\n\n" +
+                 "\n".join(f"- {p['label']}" for p in peripherals) + "\n") if peripherals else ""
     (out_dir / "README.md").write_text(
         f"# {spec.get('name', 'board')} firmware\n\nStarter firmware for {mcu['ref']} ({fam[3]}), made by WholeBoard.\n\n"
         "Install PlatformIO (VS Code extension or `pip install platformio`), then `pio run -t upload` and "
-        "`pio device monitor`.\n\n| Macro | Pin | Pad | Symbol pin | Net | Use | Connects to |\n|---|---|---|---|---|---|---|\n"
+        "`pio device monitor`.\n" + periph_md +
+        "\n| Macro | Pin | Pad | Symbol pin | Net | Use | Connects to |\n|---|---|---|---|---|---|---|\n"
         + table + "\n" + ("\n" + "\n".join("- " + n for n in notes) + "\n" if notes else ""))
     if len(found) > 1:
         notes.append(f"Firmware is for {mcu['ref']}; the board also has " + ", ".join(c["ref"] for c, _ in found[1:]) + ".")
     return {"mcu": mcu["ref"], "value": mcu.get("value"), "family": fam[3], "env": fam[0], "pins": rows,
-            "notes": notes, "dir": str(out_dir)}
+            "peripherals": peripherals, "notes": notes, "dir": str(out_dir)}

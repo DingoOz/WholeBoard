@@ -50,10 +50,13 @@ window.wbZoom = () => parseFloat(document.documentElement.style.zoom) || 1;</scr
           <div class="resize-grip" data-for="prompt" title="Drag to resize the description box (double-click to reset)"></div>
           <div class="prompt-row">
             <div class="examples" id="examples"></div>
+            <label class="btn" for="promptImages" title="Attach a photo of a breadboard, board or napkin sketch (PNG/JPEG)">📎 Attach photo/sketch</label>
+            <input type="file" id="promptImages" multiple accept="image/png,image/jpeg,image/webp" hidden>
             <label class="btn" for="importFile" title="Start from an existing KiCad schematic and board: pick the .kicad_sch (and .kicad_pcb) files, or a zip of the project folder">Import KiCad project…</label>
             <input type="file" id="importFile" multiple accept=".kicad_sch,.kicad_pcb,.kicad_pro,.zip" hidden>
             <button class="btn primary" type="submit">Design it →</button>
           </div>
+          <div id="promptThumbs" class="row-actions" hidden></div>
         </form>
         <p class="alt-route">Have a Claude plan? <button class="link-btn" type="button" data-claude-code>Design from Claude Code instead →</button></p>
       </div>

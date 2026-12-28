@@ -1,0 +1,9 @@
+* Curated LDO model for AP2112K-3.3 (3.3 V, 0.25 V dropout, 55 uA Iq)
+.subckt AP2112K_3V3 VIN GND EN NC VOUT
+B_en en_ok 0 V = 0.5 + 0.5*tanh((V(EN,GND)-1.0)/0.1)
+B_reg reg 0 V = min(3.3, max(V(VIN,GND) - 0.25, 0)) * V(en_ok)
+V_sense reg rs 0
+R_out rs VOUT 0.08
+B_in VIN GND I = max(I(V_sense), 0) + 55e-6 * V(en_ok)
+R_nc NC GND 10Meg
+.ends AP2112K_3V3

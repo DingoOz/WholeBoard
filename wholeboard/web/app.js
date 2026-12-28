@@ -1054,10 +1054,17 @@ const RENDER = {
     const body = el("div");
     if (v.errors?.length) body.append(el("b", {}, "Problems the designer must fix"), el("ul", { class: "list-err" }, findings(v.errors, "netlist", "problem")));
     if (v.warnings?.length) body.append(el("b", {}, "Notes"), el("ul", { class: "list-warn" }, findings(v.warnings, "netlist", "note")));
-    body.append(el("table", {}, el("thead", {}, el("tr", {}, ["Ref", "Value", "Footprint", "LCSC", "Description"].map(h => el("th", {}, h)))),
-      el("tbody", {}, v.components.map(c => el("tr", {}, el("td", {}, traceLink({ part: c.ref }, el("b", {}, c.ref))), el("td", {}, c.value || ""),
-        el("td", { class: "pins" }, c.footprint), el("td", {}, c.lcsc ? el("a", { href: `https://jlcpcb.com/partdetail/${c.lcsc}`, target: "_blank" }, c.lcsc) : "–"),
-        el("td", { class: "muted" }, c.description || ""))))));
+    body.append(el("table", {}, el("thead", {}, el("tr", {}, ["Ref", "Value", "Footprint", "LCSC", "Alt / Lifecycle", "Description"].map(h => el("th", {}, h)))),
+      el("tbody", {}, v.components.map(c => {
+        const flags = [];
+        if (c.alt_lcsc) flags.push(el("a", { href: `https://jlcpcb.com/partdetail/${c.alt_lcsc}`, target: "_blank", title: "Second source" }, c.alt_lcsc));
+        if (c.lifecycle && c.lifecycle !== "ok" && c.lifecycle !== "unknown") flags.push(el("span", { class: "tag bad", style: "margin-left:4px" }, c.lifecycle.toUpperCase()));
+        if (c.single_source) flags.push(el("span", { class: "tag extended", style: "margin-left:4px" }, "single source"));
+        return el("tr", {}, el("td", {}, traceLink({ part: c.ref }, el("b", {}, c.ref))), el("td", {}, c.value || ""),
+          el("td", { class: "pins" }, c.footprint), el("td", {}, c.lcsc ? el("a", { href: `https://jlcpcb.com/partdetail/${c.lcsc}`, target: "_blank" }, c.lcsc) : "–"),
+          el("td", {}, flags.length ? flags : el("span", { class: "muted" }, "–")),
+          el("td", { class: "muted" }, c.description || ""));
+      }))));
     body.append(el("h5", {}, `Nets (${v.nets.length})`), el("table", {}, el("tbody", {}, v.nets.map(n =>
       el("tr", {}, el("td", {}, traceLink({ net: n.name }, el("b", {}, n.name)), n.class === "power" ? el("span", { class: "tag preferred", style: "margin-left:6px" }, "power") : ""),
         el("td", { class: "pins" }, n.pins.join("  ")))))));
@@ -1139,10 +1146,66 @@ const RENDER = {
   bringup(v) {
     const body = el("div", {}, el("p", { class: "muted" }, "Work through this when the boards arrive." +
       (v.test_points?.length ? ` Test pads: ${v.test_points.map(t => `${t.ref} = ${t.net}`).join(", ")}.` : "")));
+    const stepChecks = new Map();
     v.steps.forEach((st, i) => {
-      body.append(el("h5", {}, `${i + 1}. ${st.title}`), el("ul", { class: "checklist" }, st.items.map(x => el("li", {}, el("label", {}, el("input", { type: "checkbox" }), " ", x)))));
+      const cbs = [];
+      body.append(el("h5", {}, `${i + 1}. ${st.title}`), el("ul", { class: "checklist" }, st.items.map(x => {
+        const cb = el("input", { type: "checkbox" });
+        cbs.push(cb);
+        return el("li", {}, el("label", {}, cb, " ", x));
+      })));
+      stepChecks.set(st.title, cbs);
       if (st.table?.rows?.length) body.append(table(st.table.head, st.table.rows));
     });
+    // Web Serial bring-up verification (#32)
+    const serialBox = el("div", { class: "serial-bringup" });
+    const serialOut = el("div", { class: "serial-results" });
+    const serialLog = el("pre", { class: "log-pre", hidden: true });
+    const applySerialRes = res => {
+      serialOut.innerHTML = "";
+      (res.checks || []).forEach(c => {
+        const cls = c.status === "pass" ? "good" : c.status === "fail" ? "bad" : "muted";
+        serialOut.append(el("p", { class: cls }, `${c.status === "pass" ? "✓" : c.status === "fail" ? "✗" : "•"} ${c.title}: ${c.detail}`));
+      });
+      (res.tick_steps || []).forEach(title => {
+        (stepChecks.get(title) || []).forEach(cb => { cb.checked = true; });
+      });
+    };
+    const serialBtn = el("button", { class: "btn primary", type: "button" }, "Verify over USB serial");
+    serialBtn.disabled = !("serial" in navigator) || !window.isSecureContext;
+    serialBtn.onclick = async () => {
+      serialLog.hidden = false; serialLog.textContent = "Opening serial port (115200 baud)…\n";
+      let port, reader, writer;
+      try {
+        port = await navigator.serial.requestPort();
+        await port.open({ baudRate: 115200 });
+        const enc = new TextEncoder(), dec = new TextDecoder();
+        writer = port.writable.getWriter();
+        reader = port.readable.getReader();
+        let buf = "";
+        await writer.write(enc.encode("ping\nscan\ngpio\n"));
+        const deadline = Date.now() + 2500;
+        while (Date.now() < deadline) {
+          const r = await Promise.race([reader.read(), new Promise(res => setTimeout(() => res({ timeout: true }), 400))]);
+          if (r.timeout || r.done) break;
+          const chunk = dec.decode(r.value);
+          buf += chunk; serialLog.textContent += chunk;
+          if (buf.includes("I2C_SCAN_DONE") && buf.includes("GPIO_OK")) break;
+        }
+        const res = await api(`/api/projects/${S.pid}/bringup/serial`, { method: "POST", body: JSON.stringify({ log: buf }) });
+        applySerialRes(res);
+      } catch (e) { serialLog.textContent += "Error: " + (e.message || e) + "\n"; }
+      finally {
+        try { reader?.releaseLock(); writer?.releaseLock(); await port?.close(); } catch (e) { /* closed */ }
+      }
+    };
+    serialBox.append(el("h5", {}, "Serial bring-up check"),
+      el("div", { class: "row-actions" }, serialBtn,
+        el("span", { class: "muted" }, v.expected_i2c?.length
+          ? `Expected I²C: ${v.expected_i2c.map(d => `${d.ref} ${d.value} (${d.address_hex})`).join(", ")}.`
+          : "Opens the board's serial port, pings the starter firmware, scans I²C and ticks matching steps.")),
+      serialOut, serialLog);
+    body.append(serialBox);
     if (v.antennas?.length) body.append(ANTENNA.measure(v));
     return card(v.title, body, { right: el("a", { href: v.url, download: v.name }, "⬇ " + v.name) });
   },
@@ -1165,8 +1228,11 @@ const RENDER = {
   },
   firmware(v) {
     const f = v.firmware;
-    return card(v.title, el("div", {}, firmwareBuild(v, f),
-      el("p", { class: "muted" }, `A PlatformIO project (Arduino framework, env ${f.env}). include/pins.h names each pin after its net; src/main.cpp blinks the LEDs, reads buttons and analog inputs and scans I²C. Upload with: pio run -t upload`),
+    const periphs = f.peripherals?.length
+      ? el("p", { class: "muted" }, "Generated peripheral drivers: " + f.peripherals.map(p => p.label).join(" · ") + ".")
+      : "";
+    return card(v.title, el("div", {}, firmwareBuild(v, f), periphs,
+      el("p", { class: "muted" }, `A PlatformIO project (Arduino framework, env ${f.env}). include/pins.h names each pin after its net; src/main.cpp includes BOM peripheral drivers, a serial CLI (ping, scan, read, gpio), LED blink and I²C scan. Upload with: pio run -t upload`),
       f.pins.length ? table(["Macro", "Pin", "Pad", "Symbol pin", "Net", "Use", "Connects to"],
         f.pins.map(r => [el("code", {}, r.macro), String(r.gpio), r.pad, r.pin_name, r.net, r.role.replace("_", " "), r.connects.join(", ")])) : el("p", {}, "No GPIO pins found."),
       f.notes?.length ? el("ul", { class: "assume" }, f.notes.map(n => el("li", {}, n))) : ""),
@@ -1595,7 +1661,36 @@ function renderQuote(v) {
   const sec = (title, part) => part ? [el("h5", {}, el("span", {}, title), el("span", {}, money(part.subtotal))),
     el("table", {}, el("tbody", {}, part.lines.map(l => el("tr", {}, el("td", {}, l.item, l.note ? el("div", { class: "muted" }, l.note) : ""), el("td", { class: "num" }, money(l.amount))))))] : [];
   const left = el("div", { class: "quote" });
+  if (q.cart_handoff) {
+    const ch = q.cart_handoff;
+    const fabVis = (S.project.visuals || []).find(x => x.kind === "files");
+    const fabBtns = (fabVis?.files || []).filter(f => /\.(zip|csv)$/i.test(f.name))
+      .map(f => el("a", { class: "btn", href: f.url, download: f.name }, "⬇ " + f.name));
+    const openBtn = el("button", { class: "btn primary", type: "button" }, "Open JLCPCB cart + copy options ↗");
+    openBtn.onclick = async () => {
+      try { await navigator.clipboard?.writeText(ch.clipboard_text); toast("Cart options copied to clipboard."); } catch (e) { /* clipboard optional */ }
+      window.open(ch.url, "_blank", "noopener");
+    };
+    left.append(el("details", { class: "cart-handoff", open: false },
+      el("summary", {}, "JLCPCB cart handoff checklist"),
+      el("div", { class: "row-actions", style: "margin:8px 0" }, openBtn, ...fabBtns),
+      el("ul", { class: "checklist" }, (ch.checklist || []).map(item =>
+        el("li", {}, el("label", {}, el("input", { type: "checkbox" }), " ", el("b", {}, item.option + ": "), item.value)))),
+      el("p", { class: "muted" }, "Upload the Gerber zip, then BOM and CPL CSVs on cart.jlcpcb.com. JLCPCB's cart is the real price.")));
+  }
   left.append(...sec("PCB fabrication", q.pcb));
+  if (q.advisor?.length) {
+    left.append(el("h5", {}, el("span", {}, "Stackup & cost advisor"), el("span", {}, `${q.advisor.length} idea${q.advisor.length > 1 ? "s" : ""}`)),
+      table(["Option", "Saves", "Notes"], q.advisor.map(a => [el("b", {}, a.title), a.saving_usd ? money(a.saving_usd) : "–", a.note || ""])));
+  }
+  if (q.variants?.length) {
+    left.append(el("h5", {}, el("span", {}, "Board variants (SKUs)"), el("span", {}, `${q.variants.length} BOMs`)),
+      table(["Variant", "Fitted", "DNP", "Total", "Per board", "Files"], q.variants.map(vr => [
+        el("b", {}, vr.name || vr.id), String(vr.fitted), (vr.dnp || []).join(", ") || "–",
+        money(vr.total), money(vr.per_board),
+        el("span", {}, vr.bom_url ? el("a", { href: vr.bom_url, download: "" }, "BOM") : "",
+          vr.cpl_url ? [" · ", el("a", { href: vr.cpl_url, download: "" }, "CPL")] : "")])));
+  }
   if (q.assembly) left.append(...sec(`Assembly (${q.assembly.type}, ${q.assembly.boards} boards)`, q.assembly));
   if (q.components) {
     left.append(el("h5", {}, el("span", {}, "Components"), el("span", {}, money(q.components.subtotal))),
@@ -2125,13 +2220,42 @@ function init() {
     } catch (e) { out.textContent = e.message; } finally { b.disabled = false; }
   });
 
+  const promptImages = [];
+  const renderPromptThumbs = () => {
+    const box = $("#promptThumbs");
+    if (!box) return;
+    box.innerHTML = "";
+    box.hidden = !promptImages.length;
+    promptImages.forEach((im, idx) => {
+      const rm = el("button", { type: "button", class: "btn", title: "Remove image", onclick: () => { promptImages.splice(idx, 1); renderPromptThumbs(); } }, "×");
+      box.append(el("span", { class: "tag" }, `📎 ${im.name} `, rm));
+    });
+  };
+  const addImageFiles = async files => {
+    for (const f of files) {
+      if (!/^image\/(png|jpeg|webp)$/i.test(f.type)) continue;
+      const dataUrl = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(f); });
+      const b64 = String(dataUrl).split(",")[1] || "";
+      if (b64) promptImages.push({ name: f.name || "pasted.png", media_type: f.type, data: b64 });
+    }
+    renderPromptThumbs();
+  };
+  $("#promptImages")?.addEventListener("change", async e => {
+    await addImageFiles([...e.target.files]);
+    e.target.value = "";
+  });
+  $("#prompt")?.addEventListener("paste", async e => {
+    const imgs = [...(e.clipboardData?.files || [])].filter(f => /^image\/(png|jpeg|webp)$/i.test(f.type));
+    if (imgs.length) await addImageFiles(imgs);
+  });
   $("#promptForm").addEventListener("submit", async e => {
     e.preventDefault();
     const prompt = $("#prompt").value.trim();
-    if (!prompt) return;
+    if (!prompt && !promptImages.length) return;
     if (!S.status.ai.ready && !await ask("The AI is not configured yet, so nothing will design the board. Start anyway?", { ok: "Start anyway" })) return;
-    const p = await api("/api/projects", { method: "POST", body: { prompt } });
+    const p = await api("/api/projects", { method: "POST", body: { prompt, images: promptImages.slice() } });
     $("#prompt").value = "";
+    promptImages.length = 0; renderPromptThumbs();
     openProject(p.id);
   });
   $("#importFile").addEventListener("change", async e => {

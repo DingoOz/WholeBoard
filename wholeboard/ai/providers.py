@@ -129,8 +129,15 @@ class AnthropicSession:
     def label(self) -> str:
         return f"Claude ({self.model})"
 
-    def add_user(self, text: str) -> None:
-        self.messages.append({"role": "user", "content": text})
+    def add_user(self, text: str, images: list[dict] | None = None) -> None:
+        if images:
+            blocks: list = [{"type": "text", "text": text}]
+            for im in images:
+                blocks.append({"type": "image", "source": {
+                    "type": "base64", "media_type": im.get("media_type") or "image/png", "data": im["data"]}})
+            self.messages.append({"role": "user", "content": blocks})
+        else:
+            self.messages.append({"role": "user", "content": text})
 
     def add_tool_results(self, results: list[tuple[str, str | dict, bool]], extra_text: str | None = None) -> None:
         """A result is text, or {"text": ..., "images": [{"media_type", "data" (base64), "label"}]}."""
@@ -499,8 +506,15 @@ class OpenAISession:
     def label(self) -> str:
         return f"{self.model} (OpenAI-compatible)"
 
-    def add_user(self, text: str) -> None:
-        self.messages.append({"role": "user", "content": text})
+    def add_user(self, text: str, images: list[dict] | None = None) -> None:
+        if images:
+            parts: list = [{"type": "text", "text": text}]
+            for im in images:
+                mt = im.get("media_type") or "image/png"
+                parts.append({"type": "image_url", "image_url": {"url": f"data:{mt};base64,{im['data']}"}})
+            self.messages.append({"role": "user", "content": parts, "_images": True})
+        else:
+            self.messages.append({"role": "user", "content": text})
 
     def add_tool_results(self, results: list[tuple[str, str | dict, bool]], extra_text: str | None = None) -> None:
         images: list = []
