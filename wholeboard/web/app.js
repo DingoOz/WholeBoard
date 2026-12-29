@@ -2143,6 +2143,11 @@ function init() {
   $("#homeLink").onclick = e => { e.preventDefault(); showHome(); };
   $("#newBtn").onclick = () => { showHome(); $("#prompt").focus(); };
   $("#settingsBtn").onclick = () => openSettings();
+  if (window.wholeboardDesktop?.isDesktop) {
+    const srvBtn = el("button", { class: "btn ghost", type: "button", title: "Switch between local and remote WholeBoard servers" }, "⇄ Server");
+    srvBtn.onclick = () => window.wholeboardDesktop.openConnectDialog();
+    $("#settingsBtn")?.before(srvBtn);
+  }
   $("#tourBtn").onclick = () => startTour();
   document.querySelectorAll("[data-claude-code]").forEach(b => b.onclick = () => openClaudeCode());
   $("#saveSettings").onclick = () => saveSettings();
