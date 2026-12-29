@@ -1,0 +1,12 @@
+* Curated 3.3 V CAN transceiver model (TI SN65HVD230)
+.subckt SN65HVD230 D GND VCC R VREF CANL CANH RS
+I_vcc VCC GND 10m
+B_vref VREF GND V = 0.5 * V(VCC,GND)
+B_canh CANH GND V = 0.5 * V(VCC,GND) + 0.5 * (1 - (0.5 + 0.5*tanh((V(D,GND)-1.5)/0.1)))
+B_canl CANL GND V = 0.5 * V(VCC,GND) - 0.5 * (1 - (0.5 + 0.5*tanh((V(D,GND)-1.5)/0.1)))
+R_canh CANH GND 50k
+R_canl CANL GND 50k
+R_d D GND 1Meg
+R_r R GND 100k
+R_rs RS GND 100k
+.ends SN65HVD230

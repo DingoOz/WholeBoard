@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from . import design
+from . import design, firmware
 
 FLASH = {
     "ESP32": "Hold BOOT, tap RESET (or plug in USB while holding BOOT), release BOOT, then `pio run -t upload`, "
@@ -31,7 +31,52 @@ def _f(v, unit: str, digits: int = 3) -> str:
     return f"{float(v):.{digits}g} {unit}"
 
 
-def guide(spec: dict, sim_res: dict | None, budget: dict | None, fw: dict | None) -> dict:
+def _antenna_step(antennas: list[dict], boxed: bool) -> dict | None:
+    """Measure the antenna's match with a VNA, in the box and out of it."""
+    radiators = [a for a in antennas if a["kind"] != "connector"]
+    connectors = [a for a in antennas if a["kind"] == "connector"]
+    if not antennas:
+        return None
+    items, rows = [], []
+    for a in radiators or connectors:
+        lo, hi = a["band_mhz"]
+        rows.append([a["ref"], f"{lo:g}–{hi:g} MHz", "−10 dB or better", "", ""])
+    items.append("Calibrate a VNA (a NanoVNA is enough) across the band with open, short and load standards at the end of "
+                 "the cable you will connect, then sweep the return loss (S11) and note the resonance and the worst "
+                 "value inside the band.")
+    if connectors:
+        items.append("Connect the VNA through " + ", ".join(a["ref"] for a in connectors) + " (the u.FL or SMA "
+                     "connector), with the board's radio held in reset so it does not transmit into the VNA.")
+    chips = [a for a in radiators if a["kind"] == "chip"]
+    modules = [a for a in radiators if a["kind"] == "module"]
+    if chips:
+        items.append("For " + ", ".join(a["ref"] for a in chips) + ": solder a short 50 Ω pigtail (thin coax with a "
+                     "u.FL plug) at the antenna feed, the shield to the nearest ground pad, and calibrate at its end. "
+                     "Lift the series 0 Ω part so the VNA sees only the antenna side.")
+    if modules:
+        items.append("For " + ", ".join(a["ref"] for a in modules) + ": the feed is under the module's shield. "
+                     "Measure where the module brings it out (its u.FL version, or a test pad); otherwise compare "
+                     "the received signal strength (RSSI) against a known-good board at a fixed distance, in and out "
+                     "of the box.")
+    items.append(("Measure with the board fitted in its enclosure, lid closed, and again outside it. "
+                  if boxed else "Measure on the bare board, and again in its final enclosure, lid closed. ")
+                 + "Plastic close to the antenna pulls the resonance down; metal detunes it and blocks it.")
+    if chips or connectors:
+        items.append("If the resonance is off, tune the pi network (the series 0 Ω part and the two unfitted shunt "
+                     "pads): read the impedance on the Smith chart at the band centre, work out an L or C match, fit it "
+                     "and measure again.")
+    if modules:
+        items.append("A module's antenna cannot be re-tuned. If it fails, move the module so its antenna overhangs the "
+                     "board edge, give it more room in the box or a plastic window, or use the module's u.FL version "
+                     "with an external antenna.")
+    items.append("Enter the measured resonance and S11 in WholeBoard (under this guide) so the report keeps them with "
+                 "this revision.")
+    return {"title": "Antenna match (VNA)", "items": items,
+            "table": {"head": ["Antenna", "Band", "Target", "In the box", "Outside"], "rows": rows}}
+
+
+def guide(spec: dict, sim_res: dict | None, budget: dict | None, fw: dict | None,
+          antennas: list[dict] | None = None, boxed: bool = False) -> dict:
     spec = design.normalise(spec)
     sim_res = sim_res or {}
     budget = budget or {}
@@ -143,6 +188,11 @@ def guide(spec: dict, sim_res: dict | None, budget: dict | None, fw: dict | None
             "I²C: the starter firmware's scan should list every device's address. USB: the board should enumerate "
             "(lsusb / Device Manager). UART/CAN/RS-485: loop back or talk to a known-good device."]})
 
+    # 9. antennas
+    st = _antenna_step(antennas or [], boxed)
+    if st:
+        steps.append(st)
+
     md = [f"# Bring-up guide: {spec.get('name')}", "", spec.get("summary") or "", ""]
     for i, st in enumerate(steps, 1):
         md += [f"## {i}. {st['title']}", ""]
@@ -151,4 +201,97 @@ def guide(spec: dict, sim_res: dict | None, budget: dict | None, fw: dict | None
             md += ["", "| " + " | ".join(st["table"]["head"]) + " |", "|" + "---|" * len(st["table"]["head"])]
             md += ["| " + " | ".join(str(c) for c in r) + " |" for r in st["table"]["rows"]]
         md.append("")
-    return {"steps": steps, "test_points": [{"ref": r, "net": n} for n, r in tps.items()], "markdown": "\n".join(md)}
+    return {"steps": steps, "antennas": [{"ref": a["ref"], "band_mhz": a["band_mhz"], "kind": a["kind"]}
+                                         for a in antennas or []],
+            "test_points": [{"ref": r, "net": n} for n, r in tps.items()],
+            "expected_i2c": expected_i2c(spec),
+            "markdown": "\n".join(md)}
+
+
+def expected_i2c(spec: dict) -> list[dict]:
+    """I2C devices expected on the bus from the BOM, with their supply rail, decoupling cap and test pad."""
+    spec = design.normalise(spec)
+    comps = {c["ref"]: c for c in spec["components"]}
+    tps = {c["test_point_for"]: c["ref"] for c in spec["components"] if c.get("test_point_for")}
+    out = []
+    for p in firmware.detect_peripherals(spec):
+        if "address" not in p:
+            continue
+        ref = p["ref"]
+        rail = None
+        caps: list[str] = []
+        sheet = (comps.get(ref) or {}).get("sheet")
+        for n in spec["nets"]:
+            refs_on_net = {pin.split(".", 1)[0] for pin in n.get("pins") or []}
+            if ref in refs_on_net and re.match(r"^(\+?3V3|\+?5V|VDD|VCC|VBUS)", n["name"], re.I):
+                rail = n["name"]
+                for r in sorted(refs_on_net):
+                    c = comps.get(r)
+                    if c and re.match(r"^C\d+", r) and (not sheet or c.get("sheet") == sheet):
+                        caps.append(r)
+                break
+        out.append({
+            "ref": ref,
+            "value": p["value"],
+            "address": p["address"],
+            "address_hex": p["address_hex"],
+            "rail": rail or "+3V3",
+            "caps": caps[:2],
+            "test_point": tps.get(rail or "+3V3"),
+        })
+    return out
+
+
+def evaluate_serial(spec: dict, log_text: str) -> dict:
+    """Parse serial monitor output from the starter firmware and match I2C ACKs / GPIO sanity to the BOM."""
+    exp = expected_i2c(spec)
+    found_addrs = sorted({int(m.group(1), 16) for m in re.finditer(r"I2C\s+device\s+at\s+0x([0-9a-fA-F]{1,2})", log_text)})
+    fw_alive = bool(re.search(r"Hello from WholeBoard|WB_OK", log_text))
+    gpio_ok = bool(re.search(r"GPIO_OK|pressed", log_text))
+    checks: list[dict] = [
+        {"id": "firmware", "title": "Firmware running", "status": "pass" if fw_alive else "fail",
+         "detail": "Received starter firmware banner/ping over serial." if fw_alive
+                   else "No response from firmware — check USB cable, baud rate (115200) and reset button."}
+    ]
+    tick_steps: list[str] = []
+    if fw_alive:
+        tick_steps.append("Program it")
+
+    all_i2c_ok = True
+    for d in exp:
+        if d["address"] in found_addrs:
+            checks.append({"id": f"i2c_{d['ref']}", "title": f"{d['ref']} ({d['value']}) at {d['address_hex']}",
+                           "status": "pass", "detail": f"ACK received at {d['address_hex']}."})
+        else:
+            all_i2c_ok = False
+            hints = []
+            if d["caps"]:
+                hints.append(", ".join(d["caps"]))
+            tp_part = f"the {d['rail']} test pad ({d['test_point']})" if d["test_point"] else f"the {d['rail']} rail"
+            hints.append(tp_part)
+            checks.append({
+                "id": f"i2c_{d['ref']}",
+                "title": f"{d['ref']} ({d['value']}) at {d['address_hex']}",
+                "status": "fail",
+                "detail": f"{d['ref']} ({d['value']}) not ACK'ing at {d['address_hex']} — check {' and '.join(hints)}.",
+            })
+    exp_addrs = {d["address"] for d in exp}
+    extra = [f"0x{a:02X}" for a in found_addrs if a not in exp_addrs]
+    if extra:
+        checks.append({"id": "i2c_extra", "title": "Additional I²C devices", "status": "info",
+                       "detail": "Also responded on I²C: " + ", ".join(extra) + "."})
+    if exp and all_i2c_ok:
+        tick_steps.append("Interfaces")
+    elif not exp and found_addrs:
+        tick_steps.append("Interfaces")
+    if gpio_ok:
+        checks.append({"id": "gpio", "title": "GPIO / LED / button check", "status": "pass",
+                       "detail": "Firmware reported GPIO sanity OK."})
+        tick_steps.append("Signals and indicators")
+    return {
+        "firmware_alive": fw_alive,
+        "found_addresses": [f"0x{a:02X}" for a in found_addrs],
+        "checks": checks,
+        "tick_steps": tick_steps,
+        "ok": fw_alive and all_i2c_ok,
+    }

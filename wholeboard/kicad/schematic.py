@@ -22,7 +22,7 @@ from pathlib import Path
 
 from .. import design, sexpr
 from ..sexpr import S, Sym, find, find_all, num, tag
-from . import libs
+from . import libs, schnets
 
 FORMAT_VERSION = "20260306"
 GRID = 2.54
@@ -387,9 +387,58 @@ def _label(kind: str, net: str, x: float, y: float, ang: float) -> list:
             S(Sym("fields_autoplaced"), Sym("yes")), eff, [Sym("uuid"), uid()]]
 
 
+def _wire(x1: float, y1: float, x2: float, y2: float) -> list:
+    return [Sym("wire"), [Sym("pts"), S(Sym("xy"), round(x1, 4), round(y1, 4)),
+                          S(Sym("xy"), round(x2, 4), round(y2, 4))],
+            [Sym("stroke"), S(Sym("width"), 0), S(Sym("type"), Sym("default"))],
+            [Sym("uuid"), uid()]]
+
+
+def _junction(x: float, y: float) -> list:
+    return [Sym("junction"), S(Sym("at"), round(x, 4), round(y, 4)),
+            S(Sym("diameter"), 0), S(Sym("color"), 0, 0, 0, 0), [Sym("uuid"), uid()]]
+
+
+def _seg_hits_pin(x1: float, y1: float, x2: float, y2: float, foreign_pins: list[tuple[float, float]]) -> bool:
+    """True if orthogonal segment (x1,y1)-(x2,y2) passes within 0.6 mm of any pin on a different net."""
+    minx, maxx = min(x1, x2) - 0.6, max(x1, x2) + 0.6
+    miny, maxy = min(y1, y2) - 0.6, max(y1, y2) + 0.6
+    for px, py in foreign_pins:
+        if minx <= px <= maxx and miny <= py <= maxy:
+            return True
+    return False
+
+
+def _route_pair(p1: tuple[float, float], p2: tuple[float, float],
+                foreign_pins: list[tuple[float, float]]) -> list[tuple[float, float, float, float]] | None:
+    """Try an orthogonal 1- or 2-segment wire route between p1 and p2 that avoids all foreign pins."""
+    x1, y1 = p1
+    x2, y2 = p2
+    if abs(x1 - x2) < 1e-3 and abs(y1 - y2) < 1e-3:
+        return []
+    if abs(x1 - x2) < 1e-3 or abs(y1 - y2) < 1e-3:
+        return [(x1, y1, x2, y2)] if not _seg_hits_pin(x1, y1, x2, y2, foreign_pins) else None
+    # Try horizontal-first elbow, then vertical-first elbow, then offset Z-routes
+    candidates = [
+        [(x1, y1, x2, y1), (x2, y1, x2, y2)],
+        [(x1, y1, x1, y2), (x1, y2, x2, y2)],
+    ]
+    for offset in (2.54, -2.54, 5.08, -5.08):
+        xm = _snap((x1 + x2) / 2 + offset)
+        candidates.append([(x1, y1, xm, y1), (xm, y1, xm, y2), (xm, y2, x2, y2)])
+    for segs in candidates:
+        if all(not _seg_hits_pin(a, b, c, d, foreign_pins) for a, b, c, d in segs):
+            return [(a, b, c, d) for a, b, c, d in segs if abs(a - c) > 1e-3 or abs(b - d) > 1e-3]
+    return None
+
+
 def _symbols(out: list, items: list[dict], placed: list, name: str, inst_path: str, pin_net: dict,
-             label_kind) -> None:
-    """Append the placed symbol instances, their labels and no-connect flags."""
+             label_kind, col: schnets.Collector | None = None, sheet: int = 0, power: set[str] = frozenset()) -> None:
+    """Append the placed symbol instances, direct wires for nearby same-sheet signal nets, labels and no-connects."""
+    # Collect all connected pin endpoints first so we can wire nearby same-sheet signal nets cleanly
+    net_pins: dict[str, list[dict]] = {}
+    all_pin_coords: list[tuple[float, float, str | None]] = []
+
     for it, (ox, oy) in zip(items, placed):
         c, node, unit = it["c"], it["node"], it["unit"]
         x0, y0, x1, y1 = it["bbox"]
@@ -430,14 +479,70 @@ def _symbols(out: list, items: list[dict], placed: list, name: str, inst_path: s
         inst.append([Sym("instances"), [Sym("project"), name,
                      [Sym("path"), inst_path, S(Sym("reference"), ref), S(Sym("unit"), unit)]]])
         out.append(inst)
+        if col is not None:
+            col.part(ref, sheet, unit, (X + x0, Y - y1, X + x1, Y - y0), str(c.get("value") or ""))
         nc = {str(x) for x in c.get("no_connect") or []}
         for p in it["pins"]:
             px, py = X + p["x"], Y - p["y"]
             net = pin_net.get(f"{ref}.{p['number']}")
+            all_pin_coords.append((px, py, net))
             if net:
-                out.append(_label(label_kind(net), net, px, py, (p["angle"] + 180) % 360))
+                kind, ang = label_kind(net), (p["angle"] + 180) % 360
+                net_pins.setdefault(net, []).append({
+                    "px": px, "py": py, "ang": ang, "p_angle": p["angle"], "length": p["length"],
+                    "kind": kind, "ref": ref, "pin": p["number"], "name": p["name"],
+                })
+                if col is not None:
+                    a = math.radians(p["angle"])
+                    col.add(net, sheet, "pin", px, py, net in power, ref=ref, pin=p["number"], name=p["name"],
+                            x2=px + p["length"] * math.cos(a), y2=py - p["length"] * math.sin(a))
             elif p["number"] in nc or p["type"] != "no_connect":
                 out.append([Sym("no_connect"), S(Sym("at"), px, py), [Sym("uuid"), uid()]])
+
+    # Emit wires for nearby local signal nets; keep labels for power rails, hierarchical ports, or long/obstructed nets
+    for net, plist in net_pins.items():
+        kind = plist[0]["kind"]
+        wired = False
+        if kind == "label" and net not in power and 2 <= len(plist) <= 4:
+            foreign = [(x, y) for x, y, n in all_pin_coords if n != net]
+            ordered = sorted(plist, key=lambda d: (d["px"], d["py"]))
+            all_segs: list[tuple[float, float, float, float]] = []
+            ok = True
+            for a, b in zip(ordered, ordered[1:]):
+                dist = abs(a["px"] - b["px"]) + abs(a["py"] - b["py"])
+                if dist > 90.0:
+                    ok = False
+                    break
+                segs = _route_pair((a["px"], a["py"]), (b["px"], b["py"]), foreign)
+                if segs is None:
+                    ok = False
+                    break
+                all_segs.extend(segs)
+            if ok and all_segs:
+                wired = True
+                for x1, y1, x2, y2 in all_segs:
+                    out.append(_wire(x1, y1, x2, y2))
+                    if col is not None:
+                        col.add(net, sheet, "wire", x1, y1, False, x2=x2, y2=y2)
+                # Junctions where 3+ wire endpoints meet (for 3+ pin nets)
+                if len(ordered) >= 3:
+                    deg: dict[tuple[float, float], int] = {}
+                    for x1, y1, x2, y2 in all_segs:
+                        for pt in ((round(x1, 2), round(y1, 2)), (round(x2, 2), round(y2, 2))):
+                            deg[pt] = deg.get(pt, 0) + 1
+                    for (jx, jy), cnt in deg.items():
+                        if cnt >= 3:
+                            out.append(_junction(jx, jy))
+                # Single readable net label on the first pin of the wired net
+                p0 = ordered[0]
+                out.append(_label("label", net, p0["px"], p0["py"], p0["ang"]))
+                if col is not None:
+                    col.label(net, sheet, "label", p0["px"], p0["py"], p0["ang"], power=False)
+        if not wired:
+            for d in plist:
+                out.append(_label(d["kind"], net, d["px"], d["py"], d["ang"]))
+                if col is not None:
+                    col.label(net, sheet, d["kind"], d["px"], d["py"], d["ang"], power=net in power)
 
 
 def _extent(items: list[dict], placed: list, side: list = (), side_pos: list = ()) -> list[float] | None:
@@ -512,11 +617,16 @@ def build(spec: dict, out_dir: Path) -> dict:
 
     pages, notes_out = [], notes
     ports: dict[str, list[str]] = {}
+    col = schnets.Collector()
+    col.sheet("", "Main", f"{name}.kicad_sch")
+    for sh in subs:
+        col.sheet(sh["name"], sh["title"], sh["file"])
     for n, sh in enumerate(subs, start=2):
         sitems = [it for it in items if it["c"]["ref"] in set(sh["refs"])]
         placed, _, paper, pw, ph = _arrange(sitems, pin_net, power)
         body = _header(sh["uuid"], paper, pw, ph, sh["title"], list(lib_symbols.values()))
-        _symbols(body, sitems, placed, name, f"/{root_uuid}/{sh['uuid']}", pin_net, kind_for(sh["name"]))
+        _symbols(body, sitems, placed, name, f"/{root_uuid}/{sh['uuid']}", pin_net, kind_for(sh["name"]),
+                 col, n - 1, power)
         body.append(S(Sym("embedded_fonts"), Sym("no")))
         (out_dir / sh["file"]).write_text(sexpr.dumps(body) + "\n", encoding="utf-8")
         ports[sh["name"]] = sorted({net for net, ss in net_sheets.items()
@@ -529,7 +639,7 @@ def build(spec: dict, out_dir: Path) -> dict:
               _snap(max(10.16, (len(ports[sh["name"]]) + 1) * GRID))) for sh in subs]
     placed, side_pos, paper, pw, ph = _arrange(ritems, pin_net, power, sizes)
     sch = _header(root_uuid, paper, pw, ph, spec.get("summary", name) or name, list(lib_symbols.values()))
-    _symbols(sch, ritems, placed, name, f"/{root_uuid}", pin_net, kind_for(""))
+    _symbols(sch, ritems, placed, name, f"/{root_uuid}", pin_net, kind_for(""), col, 0, power)
     for sh, (w, h), (sx, sy), page in zip(subs, sizes, side_pos, pages):
         X, Y = _snap(20 + sx), _snap(20 + sy + 4)
         node = [Sym("sheet"), S(Sym("at"), X, Y), S(Sym("size"), w, h),
@@ -541,11 +651,14 @@ def build(spec: dict, out_dir: Path) -> dict:
                  [Sym("effects"), [Sym("font"), S(Sym("size"), 1.27, 1.27)], S(Sym("justify"), Sym("left"), Sym("bottom"))]],
                 [Sym("property"), "Sheetfile", sh["file"], S(Sym("at"), X, Y + h + 0.5846, 0),
                  [Sym("effects"), [Sym("font"), S(Sym("size"), 1.27, 1.27)], S(Sym("justify"), Sym("left"), Sym("top"))]]]
+        col.blocks.append({"s": 0, "sheet": sh["name"], "box": [X, Y, X + w, Y + h]})
         for k, net in enumerate(ports[sh["name"]]):
             py = Y + GRID * (k + 1)
             node.append([Sym("pin"), net, Sym("passive"), S(Sym("at"), X, py, 180), [Sym("uuid"), uid()],
                          [Sym("effects"), [Sym("font"), S(Sym("size"), 1.27, 1.27)], S(Sym("justify"), Sym("left"))]])
             sch.append(_label("label", net, X, py, 180))
+            col.label(net, 0, "label", X, py, 180)
+            col.add(net, 0, "sheet_pin", X, py, text=net, sheet=sh["name"])
         node.append([Sym("instances"), [Sym("project"), name, [Sym("path"), f"/{root_uuid}", S(Sym("page"), str(page["page"]))]]])
         sch.append(node)
     sch.append([Sym("sheet_instances"), [Sym("path"), "/", S(Sym("page"), "1")]])
@@ -555,7 +668,8 @@ def build(spec: dict, out_dir: Path) -> dict:
     extent = _extent(ritems, placed, sizes, side_pos)
     pages.insert(0, {"name": "", "title": "Main", "file": path.name, "page": 1, "extent": extent,
                      "parts": len(root["refs"])})
-    return {"sch": str(path), "paper": paper, "notes": notes_out, "extent": extent, "pages": pages}
+    return {"sch": str(path), "paper": paper, "notes": notes_out, "extent": extent, "pages": pages,
+            "nets": col.data()}
 
 
 def crop_svg(svg: Path, extent: list[float], margin: float = 6.0) -> None:

@@ -1,0 +1,20 @@
+{
+  "_about": "House DFM profile: JLCPCB limits plus no 0201/0402 passives for easy hand-rework.",
+  "name": "House (no 0402)",
+  "last_checked": "2026-10-22",
+  "forbidden_packages": ["0201", "0402"],
+  "layers": {
+    "2": {"min_track": 0.15, "min_clearance": 0.15, "min_via_drill": 0.3, "min_via_diameter": 0.5,
+          "via_annular": 0.1, "pad_annular": 0.15, "min_pth_drill": 0.3},
+    "4": {"min_track": 0.127, "min_clearance": 0.127, "min_via_drill": 0.3, "min_via_diameter": 0.45,
+          "via_annular": 0.075, "pad_annular": 0.13, "min_pth_drill": 0.3},
+    "6": {"min_track": 0.127, "min_clearance": 0.127, "min_via_drill": 0.3, "min_via_diameter": 0.45,
+          "via_annular": 0.075, "pad_annular": 0.13, "min_pth_drill": 0.3}
+  },
+  "any": {
+    "hole_to_hole": 0.5, "via_to_via_hole": 0.254, "hole_to_copper": 0.254,
+    "silk_to_pad": 0.15, "min_text_height": 1.0, "min_text_thickness": 0.15,
+    "edge_clearance": 0.4, "max_aspect_ratio": 8
+  },
+  "cost": {}
+}

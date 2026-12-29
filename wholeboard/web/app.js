@@ -547,9 +547,10 @@ function renderStage() {
   const key = S.selStep;
   if (key === "summary") { stage.append(renderSummary()); return; }
   const vis = S.visuals[key] || {};
-  const order = ["import", "viewer", "live", "board", "svg", "erc", "sim", "power", "netlist", "drc", "checks", "impedance", "images", "files", "panel", "report", "bringup", "firmware", "review", "case", "enclosure", "quote"];
+  const order = ["import", "viewer", "live", "board", "svg", "erc", "sim", "power", "netlist", "drc", "checks", "impedance", "mains", "antenna", "antennasim", "images", "files", "panel", "report", "bringup", "firmware", "review", "case", "enclosure", "quote"];
   const kinds = Object.keys(vis).sort((a, b) => order.indexOf(a) - order.indexOf(b));
   if (key === "sim" && vis.sim?.result?.ran && S.visuals.outputs?.files) kinds.unshift("simlab");
+  if (key === "sim" && S.visuals.drc?.antenna?.report?.antennas?.some(a => a.kind !== "connector") && !kinds.includes("antennasim")) kinds.push("antennasim");
   if (key === "route" && !S.liveViewer) { const i = kinds.indexOf("viewer"); if (i >= 0) kinds.splice(i, 1); }
   if (key === "place" && !placing()) { const i = kinds.indexOf("live"); if (i >= 0) kinds.splice(i, 1); }
   const extra = key === "brief" ? briefCard() : key === "parts" ? partsCard() : null;
@@ -846,6 +847,7 @@ const CHECK_HELP = {
   checks: ["Board checks", "WholeBoard works out the current in each track (from the simulation, or estimated), then how much it heats, how much voltage it loses, how far each chip's supply pins are from a decoupling capacitor, whether those capacitors can hold the rail through the chip's current steps, how close each crystal sits to its load capacitors and its chip, and how big each switching regulator's input loop is."],
   impedance: ["Controlled impedance", "Traces that need a set impedance (USB, Ethernet, fast buses) are measured: their width, length, vias and stubs, and how closely the pairs and buses match in length."],
   mains: ["Mains spacing", "Mains voltage needs wide gaps. WholeBoard measures the clearance through the air and the creepage along the board between mains copper and everything else."],
+  antenna: ["Antenna placement", "Each antenna is checked against its vendor's numbers (or a generic figure, labelled so, where the vendor gives none): its end at a board edge, no copper under it, no tall or metal parts in its keep-out or in front of it, ground plane under the rest of the module, and enough room to the enclosure's walls, lid and metal screws. Plastic close to an antenna lowers its frequency; metal detunes and blocks it. Measure the real board with a VNA to be sure."],
   case: ["Case fit", "The board is fitted into the chosen case: the parts must clear the lid, and the connectors must line up with holes in its walls."],
   heat: ["Heat in the box", "How warm the air and the parts get inside the enclosure, from the power the board uses and how much heat leaves through the walls and vents."],
   review: ["Visual review", "The AI looks at the 3D renders of the board as a reviewer would, for parts, connectors, LEDs and buttons that are missing, crowded or facing the wrong way."],
@@ -952,11 +954,14 @@ function showFinding(f) {
       d._view = new BoardView(host, geo, { marks, markColor: f.severity === "warning" || f.severity === "note" ? "#ffc83d" : "#ff4d6d" });
     }).catch(() => { host.textContent = "The board could not be loaded."; });
   }
+  const traceThen = req => el("button", { type: "button", class: "trace-from", title: "Show it in the schematic and follow it round the sheets",
+    onclick: () => { d.close(); traceInSchematic(req); } }, "Trace");
+  const canTrace = !!traceStep();
   if (parts.length) body.append(el("h5", {}, "Parts it names"), table(["Ref", "Value", "Footprint", "LCSC", "Description"],
-    parts.map(c => [el("b", {}, c.ref), c.value || "", el("span", { class: "pins" }, c.footprint),
+    parts.map(c => [el("span", {}, el("b", {}, c.ref), canTrace ? traceThen({ part: c.ref }) : ""), c.value || "", el("span", { class: "pins" }, c.footprint),
       c.lcsc ? el("a", { href: `https://jlcpcb.com/partdetail/${c.lcsc}`, target: "_blank", rel: "noopener" }, c.lcsc) : "–", el("span", { class: "muted" }, c.description || "")])));
   if (nets.length) body.append(el("h5", {}, "Nets it names"), table(["Net", "Pins"],
-    nets.slice(0, 8).map(n => [el("b", {}, n.name), el("span", { class: "pins" }, n.pins.join("  "))])));
+    nets.slice(0, 8).map(n => [el("span", {}, el("b", {}, n.name), canTrace ? traceThen({ net: n.name }) : ""), el("span", { class: "pins" }, n.pins.join("  "))])));
 
   $("#findingAsk").onclick = () => {
     d.close();
@@ -967,6 +972,31 @@ function showFinding(f) {
   };
   d.onclose = () => { d._view?.destroy(); d._view = null; };
   d.showModal();
+}
+
+// ------------------------------------------------------------------ net tracing
+// The step whose schematic can trace nets: the drawn schematic, or an imported project's own one.
+function traceStep() {
+  if (S.visuals.schematic?.svg?.nets) return "schematic";
+  if (S.visuals.brief?.svg?.nets) return "brief";
+  return null;
+}
+
+// Open the schematic and trace a net ({net}) or part ({part}) in it.
+function traceInSchematic(req) {
+  const step = traceStep();
+  if (!step) { toast("There is no schematic to trace in yet."); return; }
+  const t = SchematicTracer.current;
+  if (S.selStep === step && t?.wrap.isConnected) { t.trace(req); t.box.focus(); return; }
+  SchematicTracer.pending = req;
+  goStep(step);
+}
+
+// A net name or part reference that traces it in the schematic when clicked (plain text when there is none).
+function traceLink(req, content) {
+  if (!traceStep()) return content;
+  return el("button", { type: "button", class: "trace-link", title: `Trace ${req.net || req.part} in the schematic`,
+    onclick: () => traceInSchematic(req) }, content);
 }
 
 const RENDER = {
@@ -992,6 +1022,14 @@ const RENDER = {
     return card(v.title, frame, { fill: true, right: el("a", { href: url, target: "_blank" }, "open in new tab") });
   },
   svg(v) {
+    if (v.nets) {
+      // the schematic with net tracing: click a net or part, or type one, and follow it round the sheets
+      const host = el("div", { class: "trace-host" });
+      const open = el("a", { href: v.url, target: "_blank" }, "open SVG");
+      const c = card(v.title, host, { fill: true, right: open });
+      new SchematicTracer(host, v, { pid: S.pid, el });
+      return c;
+    }
     const box = el("div", { class: "zoomimg" });
     const img = el("img", { src: v.url, alt: v.title });
     box.append(img);
@@ -1016,12 +1054,19 @@ const RENDER = {
     const body = el("div");
     if (v.errors?.length) body.append(el("b", {}, "Problems the designer must fix"), el("ul", { class: "list-err" }, findings(v.errors, "netlist", "problem")));
     if (v.warnings?.length) body.append(el("b", {}, "Notes"), el("ul", { class: "list-warn" }, findings(v.warnings, "netlist", "note")));
-    body.append(el("table", {}, el("thead", {}, el("tr", {}, ["Ref", "Value", "Footprint", "LCSC", "Description"].map(h => el("th", {}, h)))),
-      el("tbody", {}, v.components.map(c => el("tr", {}, el("td", {}, el("b", {}, c.ref)), el("td", {}, c.value || ""),
-        el("td", { class: "pins" }, c.footprint), el("td", {}, c.lcsc ? el("a", { href: `https://jlcpcb.com/partdetail/${c.lcsc}`, target: "_blank" }, c.lcsc) : "–"),
-        el("td", { class: "muted" }, c.description || ""))))));
+    body.append(el("table", {}, el("thead", {}, el("tr", {}, ["Ref", "Value", "Footprint", "LCSC", "Alt / Lifecycle", "Description"].map(h => el("th", {}, h)))),
+      el("tbody", {}, v.components.map(c => {
+        const flags = [];
+        if (c.alt_lcsc) flags.push(el("a", { href: `https://jlcpcb.com/partdetail/${c.alt_lcsc}`, target: "_blank", title: "Second source" }, c.alt_lcsc));
+        if (c.lifecycle && c.lifecycle !== "ok" && c.lifecycle !== "unknown") flags.push(el("span", { class: "tag bad", style: "margin-left:4px" }, c.lifecycle.toUpperCase()));
+        if (c.single_source) flags.push(el("span", { class: "tag extended", style: "margin-left:4px" }, "single source"));
+        return el("tr", {}, el("td", {}, traceLink({ part: c.ref }, el("b", {}, c.ref))), el("td", {}, c.value || ""),
+          el("td", { class: "pins" }, c.footprint), el("td", {}, c.lcsc ? el("a", { href: `https://jlcpcb.com/partdetail/${c.lcsc}`, target: "_blank" }, c.lcsc) : "–"),
+          el("td", {}, flags.length ? flags : el("span", { class: "muted" }, "–")),
+          el("td", { class: "muted" }, c.description || ""));
+      }))));
     body.append(el("h5", {}, `Nets (${v.nets.length})`), el("table", {}, el("tbody", {}, v.nets.map(n =>
-      el("tr", {}, el("td", {}, el("b", {}, n.name), n.class === "power" ? el("span", { class: "tag preferred", style: "margin-left:6px" }, "power") : ""),
+      el("tr", {}, el("td", {}, traceLink({ net: n.name }, el("b", {}, n.name)), n.class === "power" ? el("span", { class: "tag preferred", style: "margin-left:6px" }, "power") : ""),
         el("td", { class: "pins" }, n.pins.join("  ")))))));
     return card(v.title, body);
   },
@@ -1089,6 +1134,8 @@ const RENDER = {
     if (r.order_note) body.append(el("p", {}, el("b", {}, r.order_note)));
     return card(v.title, body);
   },
+  antenna(v) { return ANTENNA.check(v); },
+  antennasim(v) { return ANTENNA.sim(v); },
   mains(v) {
     const r = v.report, q = r.requirements || {}, body = el("div");
     if (q.working_v) body.append(el("p", {}, `${q.working_v} V working (${q.peak_v} V peak, ${q.impulse_v} V transients). ` +
@@ -1108,10 +1155,67 @@ const RENDER = {
   bringup(v) {
     const body = el("div", {}, el("p", { class: "muted" }, "Work through this when the boards arrive." +
       (v.test_points?.length ? ` Test pads: ${v.test_points.map(t => `${t.ref} = ${t.net}`).join(", ")}.` : "")));
+    const stepChecks = new Map();
     v.steps.forEach((st, i) => {
-      body.append(el("h5", {}, `${i + 1}. ${st.title}`), el("ul", { class: "checklist" }, st.items.map(x => el("li", {}, el("label", {}, el("input", { type: "checkbox" }), " ", x)))));
+      const cbs = [];
+      body.append(el("h5", {}, `${i + 1}. ${st.title}`), el("ul", { class: "checklist" }, st.items.map(x => {
+        const cb = el("input", { type: "checkbox" });
+        cbs.push(cb);
+        return el("li", {}, el("label", {}, cb, " ", x));
+      })));
+      stepChecks.set(st.title, cbs);
       if (st.table?.rows?.length) body.append(table(st.table.head, st.table.rows));
     });
+    // Web Serial bring-up verification (#32)
+    const serialBox = el("div", { class: "serial-bringup" });
+    const serialOut = el("div", { class: "serial-results" });
+    const serialLog = el("pre", { class: "log-pre", hidden: true });
+    const applySerialRes = res => {
+      serialOut.innerHTML = "";
+      (res.checks || []).forEach(c => {
+        const cls = c.status === "pass" ? "good" : c.status === "fail" ? "bad" : "muted";
+        serialOut.append(el("p", { class: cls }, `${c.status === "pass" ? "✓" : c.status === "fail" ? "✗" : "•"} ${c.title}: ${c.detail}`));
+      });
+      (res.tick_steps || []).forEach(title => {
+        (stepChecks.get(title) || []).forEach(cb => { cb.checked = true; });
+      });
+    };
+    const serialBtn = el("button", { class: "btn primary", type: "button" }, "Verify over USB serial");
+    serialBtn.disabled = !("serial" in navigator) || !window.isSecureContext;
+    serialBtn.onclick = async () => {
+      serialLog.hidden = false; serialLog.textContent = "Opening serial port (115200 baud)…\n";
+      let port, reader, writer;
+      try {
+        port = await navigator.serial.requestPort();
+        await port.open({ baudRate: 115200 });
+        const enc = new TextEncoder(), dec = new TextDecoder();
+        writer = port.writable.getWriter();
+        reader = port.readable.getReader();
+        let buf = "";
+        await writer.write(enc.encode("ping\nscan\ngpio\n"));
+        const deadline = Date.now() + 2500;
+        while (Date.now() < deadline) {
+          const r = await Promise.race([reader.read(), new Promise(res => setTimeout(() => res({ timeout: true }), 400))]);
+          if (r.timeout || r.done) break;
+          const chunk = dec.decode(r.value);
+          buf += chunk; serialLog.textContent += chunk;
+          if (buf.includes("I2C_SCAN_DONE") && buf.includes("GPIO_OK")) break;
+        }
+        const res = await api(`/api/projects/${S.pid}/bringup/serial`, { method: "POST", body: JSON.stringify({ log: buf }) });
+        applySerialRes(res);
+      } catch (e) { serialLog.textContent += "Error: " + (e.message || e) + "\n"; }
+      finally {
+        try { reader?.releaseLock(); writer?.releaseLock(); await port?.close(); } catch (e) { /* closed */ }
+      }
+    };
+    serialBox.append(el("h5", {}, "Serial bring-up check"),
+      el("div", { class: "row-actions" }, serialBtn,
+        el("span", { class: "muted" }, v.expected_i2c?.length
+          ? `Expected I²C: ${v.expected_i2c.map(d => `${d.ref} ${d.value} (${d.address_hex})`).join(", ")}.`
+          : "Opens the board's serial port, pings the starter firmware, scans I²C and ticks matching steps.")),
+      serialOut, serialLog);
+    body.append(serialBox);
+    if (v.antennas?.length) body.append(ANTENNA.measure(v));
     return card(v.title, body, { right: el("a", { href: v.url, download: v.name }, "⬇ " + v.name) });
   },
   report(v) {
@@ -1133,8 +1237,11 @@ const RENDER = {
   },
   firmware(v) {
     const f = v.firmware;
-    return card(v.title, el("div", {}, firmwareBuild(v, f),
-      el("p", { class: "muted" }, `A PlatformIO project (Arduino framework, env ${f.env}). include/pins.h names each pin after its net; src/main.cpp blinks the LEDs, reads buttons and analog inputs and scans I²C. Upload with: pio run -t upload`),
+    const periphs = f.peripherals?.length
+      ? el("p", { class: "muted" }, "Generated peripheral drivers: " + f.peripherals.map(p => p.label).join(" · ") + ".")
+      : "";
+    return card(v.title, el("div", {}, firmwareBuild(v, f), periphs,
+      el("p", { class: "muted" }, `A PlatformIO project (Arduino framework, env ${f.env}). include/pins.h names each pin after its net; src/main.cpp includes BOM peripheral drivers, a serial CLI (ping, scan, read, gpio), LED blink and I²C scan. Upload with: pio run -t upload`),
       f.pins.length ? table(["Macro", "Pin", "Pad", "Symbol pin", "Net", "Use", "Connects to"],
         f.pins.map(r => [el("code", {}, r.macro), String(r.gpio), r.pad, r.pin_name, r.net, r.role.replace("_", " "), r.connects.join(", ")])) : el("p", {}, "No GPIO pins found."),
       f.notes?.length ? el("ul", { class: "assume" }, f.notes.map(n => el("li", {}, n))) : ""),
@@ -1581,7 +1688,36 @@ function renderQuote(v) {
   const sec = (title, part) => part ? [el("h5", {}, el("span", {}, title), el("span", {}, money(part.subtotal))),
     el("table", {}, el("tbody", {}, part.lines.map(l => el("tr", {}, el("td", {}, l.item, l.note ? el("div", { class: "muted" }, l.note) : ""), el("td", { class: "num" }, money(l.amount))))))] : [];
   const left = el("div", { class: "quote" });
+  if (q.cart_handoff) {
+    const ch = q.cart_handoff;
+    const fabVis = (S.project.visuals || []).find(x => x.kind === "files");
+    const fabBtns = (fabVis?.files || []).filter(f => /\.(zip|csv)$/i.test(f.name))
+      .map(f => el("a", { class: "btn", href: f.url, download: f.name }, "⬇ " + f.name));
+    const openBtn = el("button", { class: "btn primary", type: "button" }, "Open JLCPCB cart + copy options ↗");
+    openBtn.onclick = async () => {
+      try { await navigator.clipboard?.writeText(ch.clipboard_text); toast("Cart options copied to clipboard."); } catch (e) { /* clipboard optional */ }
+      window.open(ch.url, "_blank", "noopener");
+    };
+    left.append(el("details", { class: "cart-handoff", open: false },
+      el("summary", {}, "JLCPCB cart handoff checklist"),
+      el("div", { class: "row-actions", style: "margin:8px 0" }, openBtn, ...fabBtns),
+      el("ul", { class: "checklist" }, (ch.checklist || []).map(item =>
+        el("li", {}, el("label", {}, el("input", { type: "checkbox" }), " ", el("b", {}, item.option + ": "), item.value)))),
+      el("p", { class: "muted" }, "Upload the Gerber zip, then BOM and CPL CSVs on cart.jlcpcb.com. JLCPCB's cart is the real price.")));
+  }
   left.append(...sec("PCB fabrication", q.pcb));
+  if (q.advisor?.length) {
+    left.append(el("h5", {}, el("span", {}, "Stackup & cost advisor"), el("span", {}, `${q.advisor.length} idea${q.advisor.length > 1 ? "s" : ""}`)),
+      table(["Option", "Saves", "Notes"], q.advisor.map(a => [el("b", {}, a.title), a.saving_usd ? money(a.saving_usd) : "–", a.note || ""])));
+  }
+  if (q.variants?.length) {
+    left.append(el("h5", {}, el("span", {}, "Board variants (SKUs)"), el("span", {}, `${q.variants.length} BOMs`)),
+      table(["Variant", "Fitted", "DNP", "Total", "Per board", "Files"], q.variants.map(vr => [
+        el("b", {}, vr.name || vr.id), String(vr.fitted), (vr.dnp || []).join(", ") || "–",
+        money(vr.total), money(vr.per_board),
+        el("span", {}, vr.bom_url ? el("a", { href: vr.bom_url, download: "" }, "BOM") : "",
+          vr.cpl_url ? [" · ", el("a", { href: vr.cpl_url, download: "" }, "CPL")] : "")])));
+  }
   if (q.assembly) left.append(...sec(`Assembly (${q.assembly.type}, ${q.assembly.boards} boards)`, q.assembly));
   if (q.components) {
     left.append(el("h5", {}, el("span", {}, "Components"), el("span", {}, money(q.components.subtotal))),
@@ -1698,7 +1834,9 @@ function renderEnclosure(v) {
   frag.append(card(v.title, el("div", { class: "mesh-wrap" }, host, bar), { fill: true, right: dl }));
   fetch(v.preview).then(r => r.json()).then(data => {
     const mv = new MeshView(host, data);
-    for (const [key, label] of [["base", "Base"], ["lid", "Lid"], ["board", "Board"]]) {
+    const groups = [["base", "Base"], ["lid", "Lid"], ["board", "Board"]];
+    if (data.meshes.some(m => m.group === "antenna")) groups.push(["antenna", "Antenna keep-out"]);
+    for (const [key, label] of groups) {
       const b = el("button", { class: "chip toggle on", type: "button" }, label);
       b.addEventListener("click", () => { mv.show[key] = !mv.show[key]; b.classList.toggle("on", mv.show[key]); mv.draw(); });
       bar.append(b);
@@ -2032,6 +2170,11 @@ function init() {
   $("#homeLink").onclick = e => { e.preventDefault(); showHome(); };
   $("#newBtn").onclick = () => { showHome(); $("#prompt").focus(); };
   $("#settingsBtn").onclick = () => openSettings();
+  if (window.wholeboardDesktop?.isDesktop) {
+    const srvBtn = el("button", { class: "btn ghost", type: "button", title: "Switch between local and remote WholeBoard servers" }, "⇄ Server");
+    srvBtn.onclick = () => window.wholeboardDesktop.openConnectDialog();
+    $("#settingsBtn")?.before(srvBtn);
+  }
   $("#tourBtn").onclick = () => startTour();
   document.querySelectorAll("[data-claude-code]").forEach(b => b.onclick = () => openClaudeCode());
   $("#saveSettings").onclick = () => saveSettings();
@@ -2109,13 +2252,42 @@ function init() {
     } catch (e) { out.textContent = e.message; } finally { b.disabled = false; }
   });
 
+  const promptImages = [];
+  const renderPromptThumbs = () => {
+    const box = $("#promptThumbs");
+    if (!box) return;
+    box.innerHTML = "";
+    box.hidden = !promptImages.length;
+    promptImages.forEach((im, idx) => {
+      const rm = el("button", { type: "button", class: "btn", title: "Remove image", onclick: () => { promptImages.splice(idx, 1); renderPromptThumbs(); } }, "×");
+      box.append(el("span", { class: "tag" }, `📎 ${im.name} `, rm));
+    });
+  };
+  const addImageFiles = async files => {
+    for (const f of files) {
+      if (!/^image\/(png|jpeg|webp)$/i.test(f.type)) continue;
+      const dataUrl = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(f); });
+      const b64 = String(dataUrl).split(",")[1] || "";
+      if (b64) promptImages.push({ name: f.name || "pasted.png", media_type: f.type, data: b64 });
+    }
+    renderPromptThumbs();
+  };
+  $("#promptImages")?.addEventListener("change", async e => {
+    await addImageFiles([...e.target.files]);
+    e.target.value = "";
+  });
+  $("#prompt")?.addEventListener("paste", async e => {
+    const imgs = [...(e.clipboardData?.files || [])].filter(f => /^image\/(png|jpeg|webp)$/i.test(f.type));
+    if (imgs.length) await addImageFiles(imgs);
+  });
   $("#promptForm").addEventListener("submit", async e => {
     e.preventDefault();
     const prompt = $("#prompt").value.trim();
-    if (!prompt) return;
+    if (!prompt && !promptImages.length) return;
     if (!S.status.ai.ready && !await ask("The AI is not configured yet, so nothing will design the board. Start anyway?", { ok: "Start anyway" })) return;
-    const p = await api("/api/projects", { method: "POST", body: { prompt } });
+    const p = await api("/api/projects", { method: "POST", body: { prompt, images: promptImages.slice() } });
     $("#prompt").value = "";
+    promptImages.length = 0; renderPromptThumbs();
     openProject(p.id);
   });
   $("#importFile").addEventListener("change", async e => {

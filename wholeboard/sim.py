@@ -24,7 +24,7 @@ import math
 import re
 from pathlib import Path
 
-from . import design, ngspice
+from . import design, ngspice, spice as spice_lib
 
 SIM_DOC = """Simulation (optional "simulation" section of the design spec, and "sim" on components)
 
@@ -244,7 +244,10 @@ def classify(p: Part) -> str:
     if sim.get("spice"):
         return "spice"
     if sim.get("model"):
-        return str(sim["model"])
+        m = str(sim["model"]).strip()
+        if spice_lib.resolve(m) is not None or m.lower().endswith((".sub", ".lib", ".cir", ".sp")):
+            return "subckt"
+        return m
     prefix = re.match(r"[A-Z]+", p.ref).group(0)
     sym = (c.get("symbol") or "").lower()
     fp = (c.get("footprint") or "").lower()
@@ -734,6 +737,71 @@ class Netlist:
                 self.models[f"user_{len(self.models)}"] = line
             elif line:
                 self.add(line)
+
+    def _m_subckt(self, p: Part) -> None:
+        """Instantiate a curated SPICE subcircuit from wholeboard/spice/ or an external .lib/.sub file,
+        falling back to the behavioural model if the model or its pins cannot be mapped."""
+        model_spec = str(p.sim.get("model") or "").strip()
+        resolved = spice_lib.resolve(model_spec)
+
+        def fallback(reason: str) -> None:
+            self.warnings.append(f"{p.ref}: SPICE model '{model_spec}' not used ({reason}); falling back to behavioural model")
+            saved = p.sim.pop("model", None)
+            try:
+                fb_kind = classify(p)
+                p.kind = fb_kind
+                getattr(self, f"_m_{fb_kind}", self._m_unknown)(p)
+            finally:
+                if saved is not None:
+                    p.sim["model"] = saved
+
+        if resolved is None:
+            fallback("model file not found")
+            return
+        path, subckt_name, desc = resolved
+        text = path.read_text(errors="replace")
+        header = None
+        for line in text.splitlines():
+            s = line.strip()
+            if s.lower().startswith(".subckt "):
+                parts = s.split()
+                if len(parts) >= 3 and (subckt_name is None or parts[1].upper() == subckt_name.upper()):
+                    header = (parts[1], parts[2:])
+                    break
+        if not header:
+            fallback("no .subckt header found")
+            return
+        sub_name, pins = header
+        nodes: list[str] = []
+        mapped = 0
+        for idx, pin in enumerate(pins, 1):
+            pad = p.pad_named(pin) or (pin if pin in p.pads else None) or (str(idx) if str(idx) in p.pads and not p.names else None)
+            if pad and p.pads.get(pad):
+                nodes.append(self.node(p.pads[pad], p.ref, pad))
+                mapped += 1
+            elif pin.upper() in ("GND", "PGND", "AGND", "VSS"):
+                nodes.append("0")
+                mapped += 1
+            else:
+                nodes.append(f"nc_{p.ref.lower()}_{pin.lower()}")
+        if mapped < 2:
+            fallback(f"only {mapped} of {len(pins)} subcircuit pins matched")
+            return
+        self.models[f"subckt_{sub_name.lower()}"] = text.strip()
+        self.add(f"X_{p.ref} {' '.join(nodes)} {sub_name}")
+        self.assumptions.append(f"{p.ref}: simulated with SPICE subcircuit {sub_name} ({desc})")
+        # If this is a regulator/converter, record driven net so power/rail checks know it is regulated
+        fb = p.pad_named("FB", "VFB", "VOUT", "VO", "OUT")
+        if fb and p.pads.get(fb):
+            fb_net = p.pads[fb]
+            rs = [q for q in self.parts if q.kind == "resistor" and fb_net in q.pads.values()]
+            rtop = [q for q in rs if self.ground not in q.pads.values()]
+            if rtop:
+                out_net = next((n for n in rtop[0].pads.values() if n != fb_net), None)
+                if out_net:
+                    self.driven[out_net] = p.ref
+            else:
+                self.driven[fb_net] = p.ref
 
     # -------------------------------------------------- ICs
     def _ground_pads(self, p: Part) -> list[str]:

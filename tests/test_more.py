@@ -611,8 +611,6 @@ def test_pads_of_one_footprint_closer_than_the_clearance():
     found = gaps(0.15)
     assert len(found) == 1 and "pads 3 and 4" in found[0] and "0.140 mm" in found[0] and "to 0.14 or less" in found[0]
     assert not gaps(0.14)
-
-
 def test_a_tool_killed_by_its_timer_says_it_timed_out():
     """Issue #9: a run stopped by the time limit returns TIMED_OUT, not the kill's exit code (-9)."""
     import sys

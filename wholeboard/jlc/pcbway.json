@@ -1,0 +1,19 @@
+{
+  "_about": "PCBWay standard manufacturing limits profile for .kicad_dru and DFM checks.",
+  "name": "PCBWay",
+  "last_checked": "2026-10-22",
+  "layers": {
+    "2": {"min_track": 0.15, "min_clearance": 0.15, "min_via_drill": 0.3, "min_via_diameter": 0.5,
+          "via_annular": 0.1, "pad_annular": 0.15, "min_pth_drill": 0.3},
+    "4": {"min_track": 0.1, "min_clearance": 0.1, "min_via_drill": 0.2, "min_via_diameter": 0.4,
+          "via_annular": 0.075, "pad_annular": 0.13, "min_pth_drill": 0.2},
+    "6": {"min_track": 0.1, "min_clearance": 0.1, "min_via_drill": 0.2, "min_via_diameter": 0.4,
+          "via_annular": 0.075, "pad_annular": 0.13, "min_pth_drill": 0.2}
+  },
+  "any": {
+    "hole_to_hole": 0.5, "via_to_via_hole": 0.254, "hole_to_copper": 0.254,
+    "silk_to_pad": 0.15, "min_text_height": 1.0, "min_text_thickness": 0.15,
+    "edge_clearance": 0.3, "max_aspect_ratio": 10
+  },
+  "cost": {}
+}

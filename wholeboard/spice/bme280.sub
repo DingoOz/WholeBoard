@@ -1,0 +1,9 @@
+* Curated environmental sensor model (Bosch BME280)
+.subckt BME280 VDD VDDIO GND SDI SCK SDO CSB
+I_vdd VDD GND 0.35m
+I_vio VDDIO GND 0.15m
+R_sdi SDI GND 10Meg
+R_sck SCK GND 10Meg
+R_sdo SDO GND 10Meg
+R_csb CSB GND 10Meg
+.ends BME280

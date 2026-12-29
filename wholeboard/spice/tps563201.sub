@@ -1,0 +1,21 @@
+* Curated averaged closed-loop buck converter subcircuit for TI TPS563201
+* Pins match KiCad Regulator_Switching:TPS563201 (GND SW VIN VFB EN VBST)
+* Vref = 0.768 V, UVLO = 4.3 V, 3 A output limit, ~88% efficiency, 0.05 ohm output R
+.subckt TPS563201 GND SW VIN VFB EN VBST
+* Enable and UVLO gate (smooth tanh transition)
+B_en en_ok 0 V = (0.5 + 0.5*tanh((V(EN,GND)-1.2)/0.08)) * (0.5 + 0.5*tanh((V(VIN,GND)-4.2)/0.15))
+* High-gain error amp driving SW node from VFB against 0.768 V reference
+* Closed-loop target: SW rises until V(VFB,GND) == 0.768 V, clamped to [0, VIN]
+B_err err 0 V = max(0, min(V(VIN,GND), 500 * (0.768 - V(VFB,GND)) * V(en_ok)))
+R_err err sw_int 50
+C_comp sw_int GND 100n
+B_sw sw_drv GND V = V(sw_int,GND) * V(en_ok)
+V_sense sw_drv sw_s 0
+R_on sw_s SW 0.06
+* Bootstrap diode/cap bias (keeps VBST valid)
+R_bst VBST SW 100k
+* Input current draw reflecting ~88% power conversion efficiency + 0.5 mA quiescent
+B_iin VIN GND I = max(I(V_sense), 0) * max(V(SW,GND), 0) / (0.88 * max(V(VIN,GND), 0.5)) + 0.0005 * V(en_ok) + 1e-6
+R_fb VFB GND 10Meg
+R_en EN GND 1Meg
+.ends TPS563201

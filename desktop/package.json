@@ -1,0 +1,50 @@
+{
+  "name": "wholeboard-desktop",
+  "version": "0.1.0",
+  "description": "WholeBoard desktop client: native Electron app for the WholeBoard AI PCB workbench",
+  "main": "main.js",
+  "license": "GPL-3.0-or-later",
+  "scripts": {
+    "start": "electron .",
+    "test": "node test.js",
+    "pack": "electron-builder --dir",
+    "dist": "electron-builder"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "org.wholeboard.desktop",
+    "productName": "WholeBoard",
+    "files": [
+      "main.js",
+      "backend.js",
+      "config.js",
+      "preload.js",
+      "splash.html",
+      "package.json"
+    ],
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Development"
+    },
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "category": "public.app-category.developer-tools"
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ]
+    }
+  },
+  "allowScripts": {
+    "electron@35.7.5": true
+  }
+}

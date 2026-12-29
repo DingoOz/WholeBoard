@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>WholeBoard Desktop</title>
+  <style>
+    :root {
+      color-scheme: dark light;
+      --bg: #0f1318;
+      --card: #171d26;
+      --border: #2a3442;
+      --text: #e8eef6;
+      --muted: #93a1b5;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --err: #f87171;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f4f6f9;
+        --card: #ffffff;
+        --border: #d8dee8;
+        --text: #111827;
+        --muted: #5b6677;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    .card {
+      width: min(480px, 92vw);
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 28px;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28);
+    }
+    h1 { margin: 0 0 6px; font-size: 22px; }
+    p.sub { margin: 0 0 18px; color: var(--muted); font-size: 14px; }
+    .status {
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: rgba(59, 130, 246, 0.12);
+      border: 1px solid rgba(59, 130, 246, 0.3);
+      font-size: 13px;
+      margin-bottom: 18px;
+      white-space: pre-wrap;
+    }
+    .status.error {
+      background: rgba(248, 113, 113, 0.12);
+      border-color: rgba(248, 113, 113, 0.4);
+      color: var(--err);
+    }
+    label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px; }
+    input[type="url"], input[type="text"] {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+      margin-bottom: 12px;
+    }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; }
+    button {
+      padding: 9px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--text);
+      font-size: 14px;
+      cursor: pointer;
+    }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+      font-weight: 600;
+    }
+    button.primary:hover { background: var(--accent-hover); }
+    button:disabled { opacity: 0.5; cursor: default; }
+    .recent { margin-top: 14px; font-size: 12px; color: var(--muted); }
+    .recent button { font-size: 12px; padding: 4px 8px; margin: 4px 4px 0 0; }
+    details { margin-top: 16px; font-size: 12px; color: var(--muted); }
+    pre {
+      max-height: 160px;
+      overflow: auto;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px;
+      font-size: 11px;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>WholeBoard</h1>
+    <p class="sub">AI PCB design workbench — Desktop Client</p>
+    <div id="status" class="status">Starting WholeBoard…</div>
+
+    <form id="remoteForm">
+      <label for="remoteUrl">Connect to a remote WholeBoard server (optional)</label>
+      <input id="remoteUrl" type="text" placeholder="http://192.168.1.50:8770">
+      <div class="row">
+        <button type="button" id="localBtn" class="primary">Use local server</button>
+        <button type="submit" id="remoteBtn">Connect to remote URL</button>
+      </div>
+    </form>
+
+    <div id="recent" class="recent" hidden></div>
+
+    <details>
+      <summary>Backend logs</summary>
+      <pre id="logs">(no logs yet)</pre>
+    </details>
+  </div>
+  <script>
+    const statusEl = document.getElementById("status");
+    const urlInput = document.getElementById("remoteUrl");
+    const localBtn = document.getElementById("localBtn");
+    const remoteBtn = document.getElementById("remoteBtn");
+    const recentEl = document.getElementById("recent");
+    const logsEl = document.getElementById("logs");
+
+    function setStatus(msg, isError = false) {
+      statusEl.textContent = msg;
+      statusEl.classList.toggle("error", isError);
+    }
+
+    async function refreshLogs() {
+      const text = await window.wholeboardDesktop.getLogs();
+      logsEl.textContent = text || "(no logs yet)";
+    }
+
+    window.wholeboardDesktop.onStatus(({ text, error }) => {
+      setStatus(text, !!error);
+      refreshLogs();
+    });
+
+    async function init() {
+      const st = await window.wholeboardDesktop.getState();
+      if (st.remoteUrl) urlInput.value = st.remoteUrl;
+      if (st.status) setStatus(st.status, !!st.error);
+      if (st.recentUrls && st.recentUrls.length) {
+        recentEl.hidden = false;
+        recentEl.innerHTML = "Recent servers:<br>";
+        for (const u of st.recentUrls) {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.textContent = u;
+          b.onclick = () => { urlInput.value = u; connectRemote(); };
+          recentEl.appendChild(b);
+        }
+      }
+      refreshLogs();
+    }
+
+    async function connectLocal() {
+      localBtn.disabled = remoteBtn.disabled = true;
+      setStatus("Starting local WholeBoard server…");
+      const res = await window.wholeboardDesktop.connectLocal();
+      localBtn.disabled = remoteBtn.disabled = false;
+      if (!res.ok) setStatus(res.error || "Could not start local server.", true);
+      refreshLogs();
+    }
+
+    async function connectRemote() {
+      const url = urlInput.value.trim();
+      if (!url) { setStatus("Enter a server URL first.", true); return; }
+      localBtn.disabled = remoteBtn.disabled = true;
+      setStatus(`Connecting to ${url}…`);
+      const res = await window.wholeboardDesktop.connectRemote(url);
+      localBtn.disabled = remoteBtn.disabled = false;
+      if (!res.ok) setStatus(res.error || "Could not connect to server.", true);
+      refreshLogs();
+    }
+
+    localBtn.addEventListener("click", connectLocal);
+    document.getElementById("remoteForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      connectRemote();
+    });
+
+    init();
+  </script>
+</body>
+</html>

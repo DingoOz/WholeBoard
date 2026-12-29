@@ -3,3 +3,5 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 site/
+desktop/node_modules/
+desktop/dist/

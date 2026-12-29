@@ -1,0 +1,9 @@
+* Curated USB-PD sink controller model (WCH CH224K)
+.subckt CH224K VDD RCFG PG VBUS DP DM GND
+I_vdd VDD GND 1.2m
+R_vbus VBUS GND 100k
+R_pg PG GND 100
+R_rcfg RCFG GND 1Meg
+R_dp DP GND 1Meg
+R_dm DM GND 1Meg
+.ends CH224K

@@ -30,4 +30,4 @@ wholeboard = "wholeboard.__main__:main"
 include = ["wholeboard*"]
 
 [tool.setuptools.package-data]
-wholeboard = ["web/*", "jlc/pricing.json"]
+wholeboard = ["web/*", "jlc/*.json", "spice/*"]
